@@ -1,0 +1,29 @@
+After GNOME Remote Desktop hands a connection over, reconnect from the start:
+what it gave out for that works only once.
+
+--- a/libfreerdp/core/connection.c
++++ b/libfreerdp/core/connection.c
+@@ -812,15 +812,19 @@
+ 	const rdpSettings* settings = rdp->settings;
+ 	WINPR_ASSERT(settings);
+ 
+-	if (!rdp->originalSettings || !freerdp_settings_get_bool(settings, FreeRDP_RdstlsSecurity))
++	if (!rdp->originalSettings || (rdp->redirectionCount == 0))
+ 		return TRUE;
+-	if ((freerdp_settings_get_uint32(settings, FreeRDP_RedirectionFlags) &
+-	     LB_PASSWORD_IS_PK_ENCRYPTED) == 0)
++	/* The routing token and password of GNOME Remote Desktop work only once too. */
++	const UINT32 flags = freerdp_settings_get_uint32(settings, FreeRDP_RedirectionFlags);
++	const BOOL rdstls = freerdp_settings_get_bool(settings, FreeRDP_RdstlsSecurity) &&
++	                    ((flags & LB_PASSWORD_IS_PK_ENCRYPTED) != 0);
++	const UINT32 handover = LB_LOAD_BALANCE_INFO | LB_PASSWORD | LB_TARGET_CERTIFICATE;
++	if (!rdstls && ((flags & handover) != handover))
+ 		return TRUE;
+ 
+ 	WINPR_ASSERT(rdp->context);
+ 	WINPR_ASSERT(rdp->context->instance);
+-	WLog_INFO(TAG, "the redirection used a one-time RDSTLS token, reconnecting through %s",
++	WLog_INFO(TAG, "the redirection used a one-time token, reconnecting through %s",
+ 	          freerdp_settings_get_string(rdp->originalSettings, FreeRDP_ServerHostname));
+ 
+ 	freerdp_channels_disconnect(rdp->context->channels, rdp->context->instance);

@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+native/.build/
+native/deps/
+*.app
+*.dmg
+*.p12

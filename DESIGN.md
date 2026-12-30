@@ -1,0 +1,173 @@
+# Design
+
+Early days: the FreeRDP build script and session layer are written, but haven't
+run on a Mac. "Proposed" and "To check" mark what isn't settled.
+
+## Goal
+
+PlainRDP for the Mac: an app that looks and behaves like it belongs there, not
+a Linux app that happens to run. It should feel right with the Mac's own
+shortcuts, trackpad, full screen and Keychain.
+
+## Decisions
+
+- **Native interface.** SwiftUI, with AppKit where SwiftUI falls short, mainly
+  the view that shows a session. Not the Linux app's GTK interface, which would
+  look out of place.
+- **Swift and a little C, no Rust.** Swift calls C directly, and the Android app
+  already has a session layer in C with no Rust or GTK in it. The cost is
+  writing profiles and password managers again in Swift.
+- **Mac habits win.** Where the Mac and the remote computer disagree, the user's
+  hands are on a Mac: copy is Cmd+C. See [Keyboard](#keyboard).
+- **Each session is its own process**, as on Linux, so a crash in FreeRDP ends
+  only that session. See [Session processes](#session-processes).
+- **Apple Silicon is what people will use; Intel is for development.** They're
+  separate builds, each made on its own kind of Mac. A single universal app can
+  come later.
+- **macOS 14 or newer.** The development Mac runs 14. Newer looks and features
+  are extras, used only where they exist.
+- **Self-contained.** FreeRDP and OpenSSL are built from source and linked into
+  the app. No Homebrew, for building or for running.
+
+### Proposed
+
+- **Separate from the Linux and Android apps**, as those are from each other.
+  Useful code is copied once and then diverges.
+- **Swift Package Manager, not an Xcode project.** It should build with only
+  Apple's Command Line Tools, over SSH. A script puts the `.app` together.
+- **Bundle ID `io.github.jed-smallwood.plainrdp`.** With a hyphen: unlike
+  Android's, it can't contain an underscore.
+- **Looks like PlainRDP.** Logo, icon and colours come from the brand kit
+  (`PlainRDP-Assets`), text in the system font.
+
+## Parts
+
+Only `native/` exists so far.
+
+| Part | Where | Starts from |
+| --- | --- | --- |
+| FreeRDP and OpenSSL, as static libraries | `native/build-deps.sh` | Android's script |
+| One session over libfreerdp | `native/session.c`, `session.h` | Android's |
+| A session's process: runs `session.c`, talks to the app | `Sources/plainrdp-session` | Linux's `helper.rs` |
+| The app's end of a session: starts it, prompts, arguments | `Session.swift` | Linux's `session.rs`, Android's `Session.kt` |
+| A session's screen, keys and mouse | `DesktopView.swift`, an `NSView` | New |
+| Windows, dialogs, settings | SwiftUI | New |
+| Passwords | `PasswordStore.swift`, over Keychain | New |
+| The `.app` bundle | `packaging/` | New |
+
+### Why Android's session layer
+
+The Linux app's `session.c` relies on Rust for input and clipboard pictures,
+and on FUSE for files. Android's has its own input queue that any thread can
+use, and reconnects by itself. It also deals with GNOME Remote Desktop handing
+a connection over after sign-in, through `freerdp.patch`.
+
+What changed in it: logging, Mac key codes instead of Linux's, and pixels in the
+order the Mac draws them. From `freerdp.patch`, only the part about reconnecting
+is kept.
+
+## How it should work
+
+- The desktop follows the window's size in real pixels, and the scale sent to
+  the server follows the display's, so Retina is sharp.
+- Certificate and sign-in prompts hold up the session's process until answered,
+  never the app.
+- Passwords go into FreeRDP's settings or its prompt, never on a command line,
+  and never into a log.
+- H.264 is decoded by the Mac's own decoder, and sound played, by FreeRDP itself
+  (`WITH_APPLE_VIDEOTOOLBOX`, `WITH_MACAUDIO`). If the decoder fails, the session
+  connects again without H.264.
+
+### Session processes
+
+The app starts `plainrdp-session`, a small program inside the bundle, once per
+session. It works as on Linux:
+
+- Messages are lines of JSON: the app writes to its standard input and it answers
+  on standard output. What it writes to standard error is the session's log.
+- Passwords go through that pipe, never on the command line.
+- Pixels don't. The session's process copies each changed area into POSIX shared
+  memory and says where; the app shows it, scaled by the GPU. If copying is too
+  slow, `IOSurface` lets both processes and the GPU share one buffer.
+- It ends when its standard input closes, so none outlive the app, even if the
+  app crashes.
+- If it dies without saying why, the app says the session crashed and offers to
+  reconnect.
+- It has no Dock icon or windows.
+
+To check: that prompts for permission, such as for the local network, name
+PlainRDP and are asked once, not per process.
+
+### Keyboard
+
+Keys go by position, so the remote computer's layout applies. Modifiers follow the
+Mac:
+
+| On the Mac | In the session |
+| --- | --- |
+| Cmd+C, V, X, Z, A, S, F and other keys | Ctrl with that key |
+| Control | Ctrl |
+| Option | Alt; the right one is AltGr |
+| Cmd+Q, H, M, W and comma | Nothing: the app's own, as in any Mac app |
+
+- Cmd by itself sends nothing. Only when another key comes is Ctrl pressed around
+  it, so letting go of Cmd doesn't open the Start menu.
+- That leaves no key for Win. Proposed: Control+Cmd acts as Win, and the Session
+  menu has Windows Key and Ctrl+Alt+Del.
+- Terminals are the catch. In a Linux one, Ctrl+C stops the program, and copy is
+  Ctrl+Shift+C, so there Cmd+C interrupts. The app can't tell what has the focus
+  on the remote computer. Cmd+Shift+C arrives as Ctrl+Shift+C and does copy.
+- Proposed, to try early: Cmd+Left and Right as Home and End, Cmd+Up and Down as
+  Ctrl+Home and Ctrl+End, Option+Left, Right and Delete as Ctrl with those.
+- The view decides all this. `session.c` only gets the resulting keys.
+- macOS keeps some shortcuts, such as Cmd+Tab and Cmd+Space. Capturing them
+  would need the Accessibility permission. Do without at first.
+- The Mac sends no key-up for most keys while Command is held, so the view has
+  to release them itself or they stick. It must also release everything when it
+  loses the focus.
+- Caps Lock comes as a change of state, not a press and a release.
+
+### Copy and paste
+
+Text and pictures, as on Android. The Mac doesn't announce clipboard changes, so
+the app checks `NSPasteboard`'s change count while a session is in front.
+
+Files come later. FreeRDP has support for them on the Mac's pasteboard
+(`WITH_CLIPRDR_FILE_APPLE`), which fetches them when they're pasted, so no FUSE
+is needed. It works on the pasteboard directly, from the session's process.
+
+## Milestones
+
+1. **Connect.** `build-deps.sh` works on Intel. One plain window: computer name,
+   sign-in and certificate prompts, and a live desktop with mouse and keyboard,
+   in a process of its own.
+   Tested against GNOME Remote Desktop, sign-in handover included.
+2. **Runs elsewhere.** GitHub builds it for Apple Silicon, and it opens and
+   performs well on such a Mac.
+3. **Keep.** Saved connections, Keychain, text and picture clipboard,
+   reconnecting, sound, full screen.
+4. **PlainRDP.** Tabs, the Overview, avatars, the brand kit.
+5. **Release.** Signing, notarization, a disk image.
+
+Milestones 1 and 2 decide whether the rest is worth building. Milestone 1 has no
+saved anything: nothing to migrate if it's thrown away.
+
+Later, if wanted: copying files, 1Password and Proton Pass, desktop login, sharing
+SSH keys, folder sharing.
+
+## Signing
+
+- Apple Silicon runs only signed code, but a free ad hoc signature is enough.
+- Without notarization, which needs Apple's paid developer account, macOS blocks
+  a downloaded app the first time. The user can allow it in System Settings,
+  unless the Mac is managed and its owner forbids it.
+- Milestones 1 to 4 don't need the account.
+
+## Open questions
+
+- Are connections kept as `.rdp` files, as on Linux, or in one JSON file, as on
+  Android? Needed by milestone 3.
+- Do the Command Line Tools alone build a SwiftUI app of this kind? If not, the
+  development Mac needs full Xcode, in a version that still runs on macOS 14.
+- Newer macOS asks before an app may reach the local network. What must the
+  bundle declare, and does an ad hoc signature make it ask again after updates?
