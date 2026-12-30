@@ -17,9 +17,8 @@ plain, native app around it. There are apps for
 [Android tablets](https://github.com/jed-smallwood/plainrdp-android) too.
 
 > [!NOTE]
-> This is early work, and hasn't been used much with real computers yet. It
-> doesn't save connections or passwords, and copy and paste between the Mac and
-> the remote desktop isn't there yet. See [what's next](#whats-next).
+> This is early work, and hasn't been used much with real computers yet. See
+> [what's next](#whats-next).
 
 ## What it does
 
@@ -27,6 +26,13 @@ plain, native app around it. There are apps for
   Option+Left moves by a word.
 - **Sharp on Retina displays.** The remote desktop follows the window's size and
   your display's scale.
+- **Copy and paste.** Text and pictures go both ways. The computer gets what you
+  copied only when you paste it there.
+- **Your connections, one click away.** Give each a picture or a colour, and
+  import the `.rdp` files you have.
+- **Tabs, and an Overview.** Sessions open in the Mac's own tabs, and the Overview
+  shows them all live.
+- **Passwords where they belong.** In your keychain, 1Password or Proton Pass.
 - **One crash doesn't take the rest.** Each session runs in its own process.
 - **Comes back by itself.** If the connection drops, PlainRDP tries again.
 - **Sound and smooth video.** You hear the computer on the Mac, and the Mac's own
@@ -63,6 +69,9 @@ PlainRDP needs macOS 14 or newer.
 | Control+click | Right-click |
 
 - Cmd+Q, W, H, M and comma stay the Mac's own. Control+Cmd+F is full screen.
+- Control+Cmd+O shows the Overview. Cmd+Shift+[ and ] go to the tab beside.
+- Option+Cmd+L types a user name and password into a login screen, if the
+  connection has a desktop login.
 - **In a Linux terminal, use Cmd+Shift+C to copy.** Cmd+C arrives as Ctrl+C, which
   stops the running program.
 - Ctrl+Alt+Del and the Windows key by itself are in the Session menu.
@@ -73,9 +82,9 @@ through it before you share it.
 
 ## What's next
 
-1. Saved connections, with passwords in Keychain
-2. Copy and paste of text and pictures, and full screen done properly
-3. Tabs, and the Overview from the other PlainRDP apps
+1. Copying files
+2. Sharing folders, printers, the microphone and SSH keys, as in the Linux app
+3. Using all displays at once
 4. A notarized release
 
 ## Build
