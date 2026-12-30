@@ -24,6 +24,8 @@ static DWORD scancode(DWORD mac_key)
 
 int main(void)
 {
+	/* So that a crash doesn't lose what came before it. */
+	(void)setvbuf(stdout, NULL, _IOLBF, 0);
 	const PrCallbacks cb = { 0 };
 	printf("FreeRDP %s\n", freerdp_get_version_string());
 	check(strstr(freerdp_get_build_config(), "WITH_APPLE_VIDEOTOOLBOX=ON") != NULL,
@@ -38,8 +40,10 @@ int main(void)
 	char* bad[] = { "plainrdp", "/no-such-option" };
 	check(pr_new(2, bad, 1, &cb) == NULL, "refuses bad arguments");
 
-	/* Nothing listens on port 1. */
-	char* args[] = { "plainrdp", "/v:127.0.0.1:1", "/u:test", "/p:test", "/gfx", "/sound",
+	/* Nothing listens on port 1. FreeRDP blanks the password where it stands, so
+	 * it can't be a literal. */
+	char password[] = "/p:test";
+	char* args[] = { "plainrdp", "/v:127.0.0.1:1", "/u:test", password, "/gfx", "/sound",
 		             "+clipboard", "/dynamic-resolution" };
 	PrContext* pc = pr_new(sizeof(args) / sizeof(args[0]), args, 1, &cb);
 	check(pc != NULL, "takes good arguments");
