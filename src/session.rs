@@ -18,9 +18,11 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
+use crate::dib;
 use crate::frame;
-use crate::ipc::{Cert, FromSession, Pointer, ToSession};
-use crate::native::{self, PrCallbacks, PrContext, from_c};
+use crate::ipc::{Cert, Clip, FromSession, Pointer, ToSession};
+use crate::native::{self, PrCallbacks, PrClip, PrContext, from_c};
+use crate::picture;
 
 /// How long to wait before each attempt to connect again.
 const PAUSES: [u64; 8] = [0, 1, 2, 3, 5, 5, 5, 5];
@@ -29,6 +31,8 @@ const LAST_WORDS: Duration = Duration::from_secs(5);
 /// Largest side of a pointer.
 const MAX_POINTER: u32 = 384;
 
+/// How long the app may take to hand over what's pasted.
+const PASTE_PATIENCE: Duration = Duration::from_secs(10);
 /// The Mac's code for the Return key.
 const RETURN: u32 = 0x24;
 
@@ -63,6 +67,9 @@ struct State {
     replies: Mutex<Receiver<Reply>>,
     screen: Mutex<Screen>,
     attempts: AtomicUsize,
+    /// Answers to pastes, by number, and how many there have been.
+    pastes: Mutex<Receiver<(u32, Option<String>)>>,
+    pasted: AtomicUsize,
 }
 
 impl State {
@@ -260,16 +267,79 @@ unsafe extern "C" fn on_retry(user: *mut c_void, first: c_int) -> c_int {
     }
 }
 
-/// Nothing is offered or fetched while the clipboard is off.
-unsafe extern "C" fn on_copied(_: *mut c_void, _: c_int, _: *const c_void, _: usize) {}
+unsafe extern "C" fn on_copied(user: *mut c_void, kind: PrClip, data: *const c_void, size: usize) {
+    if data.is_null() || size == 0 {
+        return;
+    }
+    let data = unsafe { &*slice_from_raw_parts(data.cast::<u8>(), size) };
+    let copied = match kind {
+        native::PR_CLIP_TEXT => {
+            let units = data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c));
+            let text: String = char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect();
+            Some((Clip::Text, dib::to_mac_lines(&text)))
+        }
+        native::PR_CLIP_PNG => picture::is_png(data).then(|| (Clip::Png, BASE64.encode(data))),
+        native::PR_CLIP_DIB => picture::dib_to_png(data).map(|png| (Clip::Png, BASE64.encode(png))),
+        _ => None,
+    };
+    match copied {
+        Some((clip, data)) => unsafe { state(user) }.send(&FromSession::Copied { clip, data }),
+        None => eprintln!("plainrdp: couldn't read the picture that was copied"),
+    }
+}
 
-unsafe extern "C" fn on_paste(_: *mut c_void, _: c_int, _: *mut usize) -> *mut c_void {
-    null_mut()
+/// Asks the app, and waits for a while. This is the clipboard's own thread.
+unsafe extern "C" fn on_paste(user: *mut c_void, kind: PrClip, size: *mut usize) -> *mut c_void {
+    let state = unsafe { state(user) };
+    let clip = if kind == native::PR_CLIP_TEXT {
+        Clip::Text
+    } else {
+        Clip::Png
+    };
+    let pastes = state.pastes.lock().unwrap();
+    let id = state.pasted.fetch_add(1, Ordering::Relaxed) as u32;
+    state.send(&FromSession::WantPaste { id, clip });
+    let until = Instant::now() + PASTE_PATIENCE;
+    let data = loop {
+        match pastes.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok((answer, data)) if answer == id => break data,
+            // Too late for an earlier one.
+            Ok(_) => {}
+            Err(_) => break None,
+        }
+    };
+    let bytes = data.and_then(|data| match kind {
+        native::PR_CLIP_TEXT => {
+            let text = dib::to_windows_lines(&data);
+            Some(text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>())
+        }
+        native::PR_CLIP_DIB => picture::png_to_dib(&BASE64.decode(data).ok()?),
+        _ => BASE64.decode(data).ok(),
+    });
+    let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {
+        return null_mut();
+    };
+    // FreeRDP's side frees it.
+    unsafe {
+        let copy = libc::malloc(bytes.len());
+        if !copy.is_null() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), copy.cast(), bytes.len());
+            *size = bytes.len();
+        }
+        copy
+    }
 }
 
 /// Passes on what the app says until it closes the pipe, which also happens
 /// if it crashes. Then the session ends, whatever FreeRDP is doing.
-fn read_messages(state: &State, mut stdin: impl BufRead, replies: Sender<Reply>) {
+fn read_messages(
+    state: &State,
+    mut stdin: impl BufRead,
+    replies: Sender<Reply>,
+    pastes: Sender<(u32, Option<String>)>,
+) {
     let pc = CONTEXT.load(Ordering::Acquire);
     let mut line = String::new();
     loop {
@@ -315,6 +385,10 @@ fn read_messages(state: &State, mut stdin: impl BufRead, replies: Sender<Reply>)
             }
             ToSession::AuthReply { ok: false, .. } => {
                 let _ = replies.send(Reply::Cancel);
+            }
+            ToSession::Offer { text, picture } => unsafe { native::pr_offer_clip(pc, text as c_int, picture as c_int) },
+            ToSession::Paste { id, data } => {
+                let _ = pastes.send((id, data));
             }
             ToSession::Type { text, enter, also } => {
                 let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
@@ -386,6 +460,7 @@ pub fn main() -> ! {
     stop_on_signals();
 
     let (sender, replies) = mpsc::channel();
+    let (paster, pastes) = mpsc::channel();
     // Lives until the process ends: FreeRDP's threads may still use it.
     let state: &'static State = Box::leak(Box::new(State {
         out: Mutex::new(out),
@@ -393,6 +468,8 @@ pub fn main() -> ! {
         replies: Mutex::new(replies),
         screen: Mutex::default(),
         attempts: AtomicUsize::new(0),
+        pastes: Mutex::new(pastes),
+        pasted: AtomicUsize::new(0),
     }));
     let callbacks = PrCallbacks {
         user: (&raw const *state).cast_mut().cast(),
@@ -418,7 +495,7 @@ pub fn main() -> ! {
         std::process::exit(2);
     }
     CONTEXT.store(pc, Ordering::Release);
-    std::thread::spawn(move || read_messages(state, stdin, sender));
+    std::thread::spawn(move || read_messages(state, stdin, sender, paster));
 
     let code = unsafe { native::pr_run(pc) };
     let info = unsafe { native::pr_error_info(pc) };

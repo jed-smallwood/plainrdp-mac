@@ -171,11 +171,18 @@ fn message(stdout: &mut BufReader<ChildStdout>, kind: &str) -> serde_json::Value
     }
 }
 
+/// The Mac's code of the key, not the letter's.
+fn press_with_ctrl(stdin: &mut ChildStdin, key: u32) {
+    for (code, down) in [(59, true), (key, true), (key, false), (59, false)] {
+        writeln!(stdin, r#"{{"t":"Key","code":{code},"down":{down},"repeat":false}}"#).unwrap();
+    }
+}
+
 #[test]
 fn shows_and_controls_a_desktop() {
     let mut computer = Computer::start();
     let (mut child, mut stdin, mut stdout) = start(&format!(
-        r#""/v:127.0.0.1:{}","/size:800x600","/scale-desktop:200","+dynamic-resolution","-clipboard","/sound","/gfx","/network:auto""#,
+        r#""/v:127.0.0.1:{}","/size:800x600","/scale-desktop:200","+dynamic-resolution","+clipboard","/sound","/gfx","/network:auto""#,
         computer.port
     ));
     let _limit = no_longer_than(Duration::from_secs(40), child.id());
@@ -241,6 +248,26 @@ fn shows_and_controls_a_desktop() {
     }
     writeln!(stdin, r#"{{"t":"Mouse","flags":36864,"x":100,"y":50,"ext":false}}"#).unwrap();
     assert_eq!(computer.expect("button"), "button 9000 100 50");
+
+    // Typed as a login is.
+    writeln!(stdin, r#"{{"t":"Type","text":"b","enter":true,"also":""}}"#).unwrap();
+    for key in ["key down 30", "key up 30", "key down 1c", "key up 1c"] {
+        assert_eq!(computer.expect("key"), key);
+    }
+
+    // Pasting there, and copying. The computer pastes and copies by itself when it
+    // sees Ctrl+V and Ctrl+C.
+    press_with_ctrl(&mut stdin, 8);
+    let copied = message(&mut stdout, "Copied");
+    assert_eq!(copied["clip"], "Text");
+    assert_eq!(copied["data"], "Hello from the computer");
+    writeln!(stdin, r#"{{"t":"Offer","text":true,"picture":true}}"#).unwrap();
+    while !computer.expect("offered").contains("text") {}
+    press_with_ctrl(&mut stdin, 9);
+    let wanted = message(&mut stdout, "WantPaste");
+    assert_eq!(wanted["clip"], "Text");
+    writeln!(stdin, r#"{{"t":"Paste","id":{},"data":"héllo\nMac"}}"#, wanted["id"]).unwrap();
+    assert_eq!(computer.expect("pasted"), r"pasted h\u00e9llo\u000d\u000aMac");
 
     writeln!(stdin, r#"{{"t":"Disconnect"}}"#).unwrap();
     computer.expect("disconnected");
