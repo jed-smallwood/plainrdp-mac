@@ -6,6 +6,10 @@ use std::net::TcpListener;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use objc2::AnyThread;
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
+use objc2_foundation::{NSFileCoordinator, NSFileCoordinatorReadingOptions, NSString, NSURL};
+
 fn start(args: &str) -> (Child, ChildStdin, BufReader<ChildStdout>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_plainrdp"))
         .arg("--session")
@@ -171,6 +175,26 @@ fn message(stdout: &mut BufReader<ChildStdout>, kind: &str) -> serde_json::Value
     }
 }
 
+/// Reads a file, or one in a folder, telling macOS first as the Finder does.
+fn read_like_the_finder(url: &NSString, inside: &str) -> String {
+    let url = NSURL::URLWithString(url).unwrap();
+    let coordinator = NSFileCoordinator::initWithFilePresenter(NSFileCoordinator::alloc(), None);
+    let text = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let (out, inside) = (text.clone(), inside.to_string());
+    let read = block2::RcBlock::new(move |url: std::ptr::NonNull<NSURL>| {
+        let path = std::path::PathBuf::from(unsafe { url.as_ref() }.path().unwrap().to_string());
+        let path = if inside.is_empty() { path } else { path.join(&inside) };
+        *out.borrow_mut() = std::fs::read_to_string(path).unwrap();
+    });
+    coordinator.coordinateReadingItemAtURL_options_error_byAccessor(
+        &url,
+        NSFileCoordinatorReadingOptions::empty(),
+        None,
+        &read,
+    );
+    text.take()
+}
+
 /// The Mac's code of the key, not the letter's.
 fn press_with_ctrl(stdin: &mut ChildStdin, key: u32) {
     for (code, down) in [(59, true), (key, true), (key, false), (59, false)] {
@@ -261,13 +285,44 @@ fn shows_and_controls_a_desktop() {
     let copied = message(&mut stdout, "Copied");
     assert_eq!(copied["clip"], "Text");
     assert_eq!(copied["data"], "Hello from the computer");
-    writeln!(stdin, r#"{{"t":"Offer","text":true,"picture":true}}"#).unwrap();
+    writeln!(stdin, r#"{{"t":"Offer","text":true,"picture":true,"files":false}}"#).unwrap();
     while !computer.expect("offered").contains("text") {}
     press_with_ctrl(&mut stdin, 9);
     let wanted = message(&mut stdout, "WantPaste");
     assert_eq!(wanted["clip"], "Text");
     writeln!(stdin, r#"{{"t":"Paste","id":{},"data":"héllo\nMac"}}"#, wanted["id"]).unwrap();
     assert_eq!(computer.expect("pasted"), r"pasted h\u00e9llo\u000d\u000aMac");
+
+    // The computer's files: they're fetched when something reads them.
+    press_with_ctrl(&mut stdin, 3);
+    let copied = message(&mut stdout, "Copied");
+    assert_eq!(copied["clip"], "Files");
+    writeln!(stdin, r#"{{"t":"TakeFiles"}}"#).unwrap();
+    let took = message(&mut stdout, "TookFiles");
+    let board = NSPasteboard::generalPasteboard();
+    assert_eq!(took["count"], board.changeCount(), "it's the last thing copied");
+    let urls: Vec<_> = board
+        .pasteboardItems()
+        .unwrap()
+        .iter()
+        .map(|i| i.stringForType(unsafe { NSPasteboardTypeFileURL }).unwrap())
+        .collect();
+    assert_eq!(urls.len(), 2, "a file and a folder");
+    assert_eq!(read_like_the_finder(&urls[0], ""), "Hello from a file");
+    assert_eq!(read_like_the_finder(&urls[1], "inner.txt"), "Hello from a folder");
+
+    // The Mac's files.
+    let file = computer.dir.join("From the Mac.txt");
+    std::fs::write(&file, "Hello from the Mac").unwrap();
+    let url = format!("file://{}\\r\\n", file.display()).replace(' ', "%20");
+    writeln!(stdin, r#"{{"t":"Offer","text":false,"picture":false,"files":true}}"#).unwrap();
+    while !computer.expect("offered").contains("FileGroupDescriptorW") {}
+    press_with_ctrl(&mut stdin, 9);
+    let wanted = message(&mut stdout, "WantPaste");
+    assert_eq!(wanted["clip"], "Files");
+    writeln!(stdin, r#"{{"t":"Paste","id":{},"data":"{url}"}}"#, wanted["id"]).unwrap();
+    assert_eq!(computer.expect("pasted"), "pasted file From the Mac.txt 18");
+    assert_eq!(computer.expect("contents"), "contents Hello from the Mac");
 
     writeln!(stdin, r#"{{"t":"Disconnect"}}"#).unwrap();
     computer.expect("disconnected");

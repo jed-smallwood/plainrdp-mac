@@ -26,8 +26,8 @@ plain, native app around it. There are apps for
   Option+Left moves by a word.
 - **Sharp on Retina displays.** The remote desktop follows the window's size and
   your display's scale.
-- **Copy and paste.** Text and pictures go both ways. The computer gets what you
-  copied only when you paste it there.
+- **Copy and paste.** Text, pictures and files go both ways. The computer gets what
+  you copied only when you paste it there.
 - **Your connections, one click away.** Give each a picture or a colour, and
   import the `.rdp` files you have.
 - **Tabs, and an Overview.** Sessions open in the Mac's own tabs, and the Overview
@@ -87,10 +87,9 @@ through it before you share it.
 
 ## What's next
 
-1. Copying files
-2. Sharing printers, the microphone and SSH keys, as in the Linux app
-3. Using all displays at once
-4. A notarized release
+1. Sharing printers, the microphone and SSH keys, as in the Linux app
+2. Using all displays at once
+3. A notarized release
 
 ## Build
 

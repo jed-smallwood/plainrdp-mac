@@ -10,7 +10,10 @@ typedef enum
 {
 	PR_CLIP_TEXT, /* UTF-16 without a terminator; may be unaligned */
 	PR_CLIP_PNG,
-	PR_CLIP_DIB /* a Windows bitmap without its file header */
+	PR_CLIP_DIB, /* a Windows bitmap without its file header */
+	/* Files. For paste, their file:// URLs, each ended by CR LF. For copied, only
+	 * that there are some: see pr_take_files. */
+	PR_CLIP_FILES
 } PrClip;
 
 typedef struct
@@ -42,6 +45,8 @@ typedef struct
 	/* The computer pastes what pr_offer_clip offered. Returns its bytes to
 	 * free(), or NULL. Any thread. */
 	void* (*paste)(void* user, PrClip kind, size_t* size);
+	/* pr_take_files is done, and whether it worked. Any thread. */
+	void (*took_files)(void* user, int ok);
 } PrCallbacks;
 
 typedef struct PrContext PrContext;
@@ -65,7 +70,11 @@ void pr_stop(PrContext* pc);
 void pr_resize(PrContext* pc, uint32_t width, uint32_t height, uint32_t scale);
 
 /* The app's clipboard changed: what it holds now. */
-void pr_offer_clip(PrContext* pc, int has_text, int has_picture);
+void pr_offer_clip(PrContext* pc, int has_text, int has_picture, int has_files);
+/* Puts the files that were copied on the computer on the Mac's clipboard. Each
+ * is fetched when somebody pastes it. The main thread has to run the main
+ * dispatch queue. */
+void pr_take_files(PrContext* pc);
 
 /* Input is queued, and sent in order. */
 /* key is a Mac virtual key code (NSEvent.keyCode), which names a position on

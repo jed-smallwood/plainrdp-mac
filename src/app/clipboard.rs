@@ -1,4 +1,4 @@
-//! Shares the Mac's clipboard with the session in front: text and pictures.
+//! Shares the Mac's clipboard with the session in front: text, pictures and files.
 //!
 //! The computer is only told what there is. It's read when somebody pastes it
 //! there, so what's copied for other apps, such as passwords, stays on the Mac.
@@ -14,7 +14,7 @@ use objc2_app_kit::{
     NSPasteboard, NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
     NSPasteboardTypeTIFF,
 };
-use objc2_foundation::{NSArray, NSData};
+use objc2_foundation::{NSArray, NSData, NSURL};
 
 use super::window::{self, Session};
 use super::{later, ui};
@@ -25,6 +25,8 @@ use crate::picture;
 const LOOK: Duration = Duration::from_millis(400);
 /// What's copied right before the user goes to another app still counts.
 const GRACE: Duration = Duration::from_secs(3);
+/// How long a session may take to put files on the clipboard.
+const TAKING: Duration = Duration::from_secs(5);
 
 /// A session's end of the clipboard.
 #[derive(Default)]
@@ -38,12 +40,30 @@ pub struct Clipboard {
     waiting: RefCell<Option<(Clip, String, isize)>>,
     /// What the computer was last given: the Mac's copy, and a hash.
     given: Cell<Option<(isize, u64)>>,
+    /// The session is putting files on the Mac's clipboard, since then.
+    taking: Cell<Option<Instant>>,
+    /// The Mac's copy that is files of this session's computer.
+    taken: Cell<Option<isize>>,
 }
 
 fn hash(data: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     data.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The files on the clipboard, each URL ended by CR LF.
+fn file_urls(board: &NSPasteboard) -> String {
+    let mut list = String::new();
+    for item in board.pasteboardItems().iter().flatten() {
+        let url = item.stringForType(unsafe { NSPasteboardTypeFileURL });
+        // The Finder's are file:///.file/id=…, which only macOS understands.
+        let url = url.and_then(|u| NSURL::URLWithString(&u)).and_then(|u| u.filePathURL());
+        if let Some(url) = url.and_then(|u| u.absoluteString()) {
+            list += &format!("{url}\r\n");
+        }
+    }
+    list
 }
 
 fn has(board: &NSPasteboard, kinds: &[&NSPasteboardType]) -> bool {
@@ -64,7 +84,7 @@ impl Clipboard {
         if let Some((clip, data, count)) = self.waiting.take()
             && NSPasteboard::generalPasteboard().changeCount() == count
         {
-            self.put(clip, &data);
+            self.put(session, clip, &data);
         }
         self.look(session);
     }
@@ -81,7 +101,9 @@ impl Clipboard {
         }
         let board = NSPasteboard::generalPasteboard();
         let count = board.changeCount();
-        if self.offered.replace(Some(count)) != Some(count) {
+        // The computer's own files are about to come, and mustn't be offered to it.
+        let taking = self.taking.get().is_some_and(|since| since.elapsed() < TAKING);
+        if !taking && self.offered.replace(Some(count)) != Some(count) {
             let (string, png, tiff, file) = unsafe {
                 (
                     NSPasteboardTypeString,
@@ -95,6 +117,7 @@ impl Clipboard {
             session.input(&ToSession::Offer {
                 text: !files && has(&board, &[string]),
                 picture: !files && has(&board, &[png, tiff]),
+                files,
             });
         }
         if !self.looking.replace(true) {
@@ -125,6 +148,11 @@ impl Clipboard {
                     self.given.set(Some((count, hash(text))));
                 }
                 reply(text);
+            }
+            Clip::Files => {
+                let files = file_urls(&board);
+                self.given.set(Some((count, hash(""))));
+                reply((!files.is_empty()).then_some(files));
             }
             Clip::Png => {
                 let png = board.dataForType(unsafe { NSPasteboardTypePNG });
@@ -165,13 +193,36 @@ impl Clipboard {
         }
         let just_left = self.left.get().is_some_and(|at| at.elapsed() < GRACE);
         if session.is_in_front() || just_left {
-            self.put(clip, &data);
+            self.put(session, clip, &data);
         } else {
             *self.waiting.borrow_mut() = Some((clip, data, count));
         }
     }
 
-    fn put(&self, clip: Clip, data: &str) {
+    /// The session has put files on the clipboard. None if it couldn't.
+    pub fn took_files(&self, count: Option<isize>) {
+        self.taking.set(None);
+        if count.is_some() {
+            self.offered.set(count);
+            self.taken.set(count);
+        }
+    }
+
+    /// The session is over, and its files can't be fetched any more.
+    pub fn ended(&self) {
+        let board = NSPasteboard::generalPasteboard();
+        if self.taken.take() == Some(board.changeCount()) {
+            board.clearContents();
+        }
+        self.taking.set(None);
+        self.waiting.take();
+    }
+
+    fn put(&self, session: &Session, clip: Clip, data: &str) {
+        if clip == Clip::Files {
+            self.taking.set(Some(Instant::now()));
+            return session.input(&ToSession::TakeFiles);
+        }
         let board = NSPasteboard::generalPasteboard();
         let done = match clip {
             Clip::Text => {
@@ -185,6 +236,7 @@ impl Clipboard {
                 }
                 None => false,
             },
+            Clip::Files => unreachable!("the session does it"),
         };
         if !done {
             eprintln!("plainrdp: couldn't put it on the clipboard");
