@@ -1,7 +1,7 @@
 # Design
 
-Early days: the FreeRDP build script and session layer are written, but haven't
-run on a Mac. "Proposed" and "To check" mark what isn't settled.
+Early days: milestone 1 is written, but hasn't connected to a real computer yet.
+"Proposed" and "To check" mark what isn't settled.
 
 ## Goal
 
@@ -11,12 +11,14 @@ shortcuts, trackpad, full screen and Keychain.
 
 ## Decisions
 
-- **Native interface.** SwiftUI, with AppKit where SwiftUI falls short, mainly
-  the view that shows a session. Not the Linux app's GTK interface, which would
-  look out of place.
-- **Swift and a little C, no Rust.** Swift calls C directly, and the Android app
-  already has a session layer in C with no Rust or GTK in it. The cost is
-  writing profiles and password managers again in Swift.
+- **Native interface: AppKit, from Rust.** The Mac's own windows, menus, buttons
+  and tabs, through the `objc2` crates. Not the Linux app's GTK, which would look
+  out of place.
+- **Rust and a little C, no Swift.** The Linux app's messages, session process,
+  profiles and password managers can be adapted rather than rewritten, and most
+  mistakes show up in `cargo check` on Linux. The cost: forms take more code than
+  in SwiftUI, and calling AppKit takes some `unsafe`. What only SwiftUI can do,
+  such as desktop widgets, would need some Swift.
 - **Mac habits win.** Where the Mac and the remote computer disagree, the user's
   hands are on a Mac: copy is Cmd+C. See [Keyboard](#keyboard).
 - **Each session is its own process**, as on Linux, so a crash in FreeRDP ends
@@ -33,8 +35,8 @@ shortcuts, trackpad, full screen and Keychain.
 
 - **Separate from the Linux and Android apps**, as those are from each other.
   Useful code is copied once and then diverges.
-- **Swift Package Manager, not an Xcode project.** It should build with only
-  Apple's Command Line Tools, over SSH. A script puts the `.app` together.
+- **Cargo, not an Xcode project.** It builds with only Rust, CMake and Apple's
+  Command Line Tools, over SSH. `packaging/bundle.sh` puts the `.app` together.
 - **Bundle ID `io.github.jed-smallwood.plainrdp`.** With a hyphen: unlike
   Android's, it can't contain an underscore.
 - **Looks like PlainRDP.** Logo, icon and colours come from the brand kit
@@ -42,17 +44,18 @@ shortcuts, trackpad, full screen and Keychain.
 
 ## Parts
 
-Only `native/` exists so far.
-
 | Part | Where | Starts from |
 | --- | --- | --- |
 | FreeRDP and OpenSSL, as static libraries | `native/build-deps.sh` | Android's script |
 | One session over libfreerdp | `native/session.c`, `session.h` | Android's |
-| A session's process: runs `session.c`, talks to the app | `Sources/plainrdp-session` | Linux's `helper.rs` |
-| The app's end of a session: starts it, prompts, arguments | `Session.swift` | Linux's `session.rs`, Android's `Session.kt` |
-| A session's screen, keys and mouse | `DesktopView.swift`, an `NSView` | New |
-| Windows, dialogs, settings | SwiftUI | New |
-| Passwords | `PasswordStore.swift`, over Keychain | New |
+| A session's process: runs `session.c`, talks to the app | `src/session.rs`, `native.rs` | Linux's `helper.rs` |
+| Messages between the two; the picture's shared memory | `src/ipc.rs`, `frame.rs` | Linux's |
+| What the keyboard does | `src/keys.rs` | New |
+| How a session ended, in words | `src/ending.rs` | Android's |
+| Menus, and where to connect | `src/app/mod.rs` | New |
+| The app's end of a session's process | `src/app/connection.rs` | Linux's `session.rs` |
+| A session's window; its questions | `src/app/window.rs`, `prompts.rs` | New |
+| A session's screen, keys and mouse | `src/app/view.rs`, an `NSView` | New |
 | The `.app` bundle | `packaging/` | New |
 
 ### Why Android's session layer
@@ -80,8 +83,7 @@ is kept.
 
 ### Session processes
 
-The app starts `plainrdp-session`, a small program inside the bundle, once per
-session. It works as on Linux:
+The app runs itself again as `plainrdp --session`, once per session, as on Linux:
 
 - Messages are lines of JSON: the app writes to its standard input and it answers
   on standard output. What it writes to standard error is the session's log.
@@ -90,7 +92,7 @@ session. It works as on Linux:
   memory and says where; the app shows it, scaled by the GPU. If copying is too
   slow, `IOSurface` lets both processes and the GPU share one buffer.
 - It ends when its standard input closes, so none outlive the app, even if the
-  app crashes.
+  app crashes. If FreeRDP hangs, it's gone within five seconds.
 - If it dies without saying why, the app says the session crashed and offers to
   reconnect.
 - It has no Dock icon or windows.
@@ -111,15 +113,18 @@ Mac:
 | Cmd+Q, H, M, W and comma | Nothing: the app's own, as in any Mac app |
 
 - Cmd by itself sends nothing. Only when another key comes is Ctrl pressed around
-  it, so letting go of Cmd doesn't open the Start menu.
-- That leaves no key for Win. Proposed: Control+Cmd acts as Win, and the Session
-  menu has Windows Key and Ctrl+Alt+Del.
+  it, so letting go of Cmd doesn't open the Start menu. The left Option key waits
+  in the same way, so tapping it doesn't open an Alt menu.
+- That leaves no key for Win: Control+Cmd acts as Win, and the Session menu has
+  the Windows key and Ctrl+Alt+Del. Control+Cmd+F is the Mac's full screen.
+- Cmd+click is Ctrl+click, and Control+click is a right click.
 - Terminals are the catch. In a Linux one, Ctrl+C stops the program, and copy is
   Ctrl+Shift+C, so there Cmd+C interrupts. The app can't tell what has the focus
   on the remote computer. Cmd+Shift+C arrives as Ctrl+Shift+C and does copy.
-- Proposed, to try early: Cmd+Left and Right as Home and End, Cmd+Up and Down as
+- To judge once it runs: Cmd+Left and Right as Home and End, Cmd+Up and Down as
   Ctrl+Home and Ctrl+End, Option+Left, Right and Delete as Ctrl with those.
-- The view decides all this. `session.c` only gets the resulting keys.
+- `keys.rs` decides all this, and its tests run anywhere. The session's process
+  only gets the resulting keys.
 - macOS keeps some shortcuts, such as Cmd+Tab and Cmd+Space. Capturing them
   would need the Accessibility permission. Do without at first.
 - The Mac sends no key-up for most keys while Command is held, so the view has
@@ -135,6 +140,22 @@ the app checks `NSPasteboard`'s change count while a session is in front.
 Files come later. FreeRDP has support for them on the Mac's pasteboard
 (`WITH_CLIPRDR_FILE_APPLE`), which fetches them when they're pasted, so no FUSE
 is needed. It works on the pasteboard directly, from the session's process.
+
+## Building
+
+```sh
+native/build-deps.sh   # once: FreeRDP and OpenSSL
+packaging/bundle.sh    # build/PlainRDP.app
+```
+
+Without a Mac, `cargo test` runs the tests that don't need one, and
+`cargo clippy --target aarch64-apple-darwin` checks the rest. GitHub builds and
+tests every pull request on both kinds of Mac, and keeps the app it made.
+
+To release: set the version in `Cargo.toml`, merge, and push a tag such as
+`v0.1.0` on `main`. GitHub then drafts a release with both apps attached.
+
+`plainrdp NAME` connects at once. Logs are in `~/Library/Logs/PlainRDP`.
 
 ## Milestones
 
@@ -167,7 +188,5 @@ SSH keys, folder sharing.
 
 - Are connections kept as `.rdp` files, as on Linux, or in one JSON file, as on
   Android? Needed by milestone 3.
-- Do the Command Line Tools alone build a SwiftUI app of this kind? If not, the
-  development Mac needs full Xcode, in a version that still runs on macOS 14.
 - Newer macOS asks before an app may reach the local network. What must the
   bundle declare, and does an ad hoc signature make it ask again after updates?

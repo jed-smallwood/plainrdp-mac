@@ -7,3 +7,4 @@ native/deps/
 *.app
 *.dmg
 *.p12
+target/

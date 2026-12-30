@@ -1,0 +1,4 @@
+# The oldest macOS the app runs on. Also in native/build-deps.sh and
+# packaging/Info.plist.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"
