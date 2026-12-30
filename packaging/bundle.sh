@@ -12,7 +12,9 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "${CARGO_TARGET_DIR:-target}/release/plainrdp" "$app/Contents/MacOS/"
 sed "s/VERSION/$version/" packaging/Info.plist >"$app/Contents/Info.plist"
 plutil -lint -s "$app/Contents/Info.plist"
-cp LICENSE "$app/Contents/Resources/"
+mkdir "$app/Contents/Resources/Licenses"
+cp LICENSE "$app/Contents/Resources/Licenses/PlainRDP.txt"
+cp native/deps/licenses/*.txt "$app/Contents/Resources/Licenses/"
 
 icons=$(mktemp -d)/PlainRDP.iconset
 mkdir "$icons"

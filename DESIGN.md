@@ -152,6 +152,9 @@ Without a Mac, `cargo test` runs the tests that don't need one, and
 `cargo clippy --target aarch64-apple-darwin` checks the rest. GitHub builds and
 tests every pull request on both kinds of Mac, and keeps the app it made.
 
+To release: set the version in `Cargo.toml`, merge, and push a tag such as
+`v0.1.0` on `main`. GitHub then drafts a release with both apps attached.
+
 `plainrdp NAME` connects at once. Logs are in `~/Library/Logs/PlainRDP`.
 
 ## Milestones
