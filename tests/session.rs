@@ -66,3 +66,181 @@ fn ends_with_the_app() {
     drop(stdin);
     wait(&mut child, Duration::from_secs(8));
 }
+
+/// The pretend computer of native/test-server.c.
+struct Computer {
+    child: Child,
+    said: BufReader<ChildStdout>,
+    port: u16,
+    dir: std::path::PathBuf,
+}
+
+impl Computer {
+    fn start() -> Self {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let server = root.join("native/.build/test-server");
+        assert!(
+            server.exists(),
+            "run native/test.sh first: it builds {}",
+            server.display()
+        );
+        // Free a moment ago is good enough here.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!("plainrdp-test-{port}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let made = Command::new("/usr/bin/openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "2",
+                "-subj",
+                "/CN=localhost",
+            ])
+            .arg("-keyout")
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let mut child = Command::new(server)
+            .arg(port.to_string())
+            .args([&cert, &key])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = BufReader::new(child.stdout.take().unwrap());
+        let mut this = Self { child, said, port, dir };
+        this.expect("ready");
+        this
+    }
+
+    /// Reads on until the computer says something that starts like this.
+    fn expect(&mut self, start: &str) -> String {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.said.read_line(&mut line).unwrap();
+            assert!(n > 0, "the computer went away without saying {start:?}");
+            if line.starts_with(start) {
+                return line.trim_end().to_string();
+            }
+        }
+    }
+}
+
+impl Drop for Computer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Fails rather than hangs, by ending the session's process.
+fn no_longer_than(limit: Duration, pid: u32) -> std::sync::mpsc::Sender<()> {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if wait.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+    });
+    done
+}
+
+/// Reads on until a message of this kind.
+fn message(stdout: &mut BufReader<ChildStdout>, kind: &str) -> serde_json::Value {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(
+            stdout.read_line(&mut line).unwrap() > 0,
+            "the session ended without {kind}"
+        );
+        let msg: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if msg["t"] == kind {
+            return msg;
+        }
+        assert_ne!(msg["t"], "Ended", "{msg}");
+    }
+}
+
+#[test]
+fn shows_and_controls_a_desktop() {
+    let mut computer = Computer::start();
+    let (mut child, mut stdin, mut stdout) = start(&format!(
+        r#""/v:127.0.0.1:{}","/size:800x600","/scale-desktop:200","+dynamic-resolution","-clipboard","/sound","/gfx","/network:auto""#,
+        computer.port
+    ));
+    let _limit = no_longer_than(Duration::from_secs(40), child.id());
+
+    let cert = message(&mut stdout, "Cert");
+    assert_eq!(cert["common_name"], "localhost");
+    writeln!(stdin, r#"{{"t":"CertReply","accept":2}}"#).unwrap();
+    message(&mut stdout, "Auth");
+    writeln!(
+        stdin,
+        r#"{{"t":"AuthReply","ok":true,"username":"me","password":"secret","domain":"HOME"}}"#
+    )
+    .unwrap();
+    assert_eq!(
+        computer.expect("connected"),
+        r#"connected 800x600 scale 200 user "me" domain "HOME" password right"#
+    );
+    let surface = message(&mut stdout, "Surface");
+    assert_eq!(
+        (surface["width"].as_u64(), surface["height"].as_u64()),
+        (Some(800), Some(600))
+    );
+
+    // The picture, right side up and in the right colours.
+    let name = std::ffi::CString::new(surface["name"].as_str().unwrap()).unwrap();
+    let stride = surface["stride"].as_u64().unwrap() as usize;
+    let picture = unsafe {
+        let fd = libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0 as libc::c_uint);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        let len = stride * 600;
+        let at = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
+        assert_ne!(at, libc::MAP_FAILED);
+        at.cast::<u8>()
+    };
+    let pixel = |x: usize, y: usize| unsafe {
+        let p = picture.add(y * stride + x * 4);
+        [p.add(2).read_volatile(), p.add(1).read_volatile(), p.read_volatile()]
+    };
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4);
+    let since = Instant::now();
+    // The last corner to be drawn.
+    while !near(pixel(799, 599), [255, 196, 0]) {
+        assert!(since.elapsed() < Duration::from_secs(10), "{:?}", pixel(799, 599));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(near(pixel(0, 0), [255, 196, 0]), "{:?}", pixel(0, 0));
+    assert!(near(pixel(400, 60), [59, 101, 200]), "sky: {:?}", pixel(400, 60));
+    assert!(pixel(400, 570)[1] > pixel(400, 570)[2], "hills: {:?}", pixel(400, 570));
+
+    // Ctrl+A, and a click.
+    for key in [
+        r#""code":59,"down":true"#,
+        r#""code":0,"down":true"#,
+        r#""code":0,"down":false"#,
+        r#""code":59,"down":false"#,
+    ] {
+        writeln!(stdin, r#"{{"t":"Key",{key},"repeat":false}}"#).unwrap();
+    }
+    for key in ["key down 1d", "key down 1e", "key up 1e", "key up 1d"] {
+        computer.expect(key);
+    }
+    writeln!(stdin, r#"{{"t":"Mouse","flags":36864,"x":100,"y":50,"ext":false}}"#).unwrap();
+    assert_eq!(computer.expect("button"), "button 9000 100 50");
+
+    writeln!(stdin, r#"{{"t":"Disconnect"}}"#).unwrap();
+    computer.expect("disconnected");
+    assert!(wait(&mut child, Duration::from_secs(8)).success());
+}
