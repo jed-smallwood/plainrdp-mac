@@ -156,9 +156,11 @@ is, and gets it when somebody pastes. The session's process, not the app, reads
 pictures from the computer, as they're the riskiest thing it sends. The Mac doesn't announce clipboard changes, so
 the app checks `NSPasteboard`'s change count while a session is in front.
 
-Files come later. FreeRDP has support for them on the Mac's pasteboard
-(`WITH_CLIPRDR_FILE_APPLE`), which fetches them when they're pasted, so no FUSE
-is needed. It works on the pasteboard directly, from the session's process.
+Files go through FreeRDP's own support for the Mac's pasteboard
+(`WITH_CLIPRDR_FILE_APPLE`), so no FUSE is needed. That works on the pasteboard
+from the session's process, but only when the app says so, as the app decides whose
+copy counts. The computer's files are empty stand-ins until something such as the
+Finder reads them. They're gone when the session ends.
 
 ## Building
 
@@ -192,7 +194,7 @@ To release: set the version in `Cargo.toml`, merge, and push a tag such as
 Milestones 1 and 2 decide whether the rest is worth building. Milestone 1 has no
 saved anything: nothing to migrate if it's thrown away.
 
-Later, if wanted: copying files, sharing printers, the microphone and SSH keys, all
+Later, if wanted: sharing printers, the microphone and SSH keys, all
 displays at once.
 
 ## Signing

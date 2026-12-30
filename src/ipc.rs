@@ -51,7 +51,11 @@ pub enum ToSession {
     Offer {
         text: bool,
         picture: bool,
+        files: bool,
     },
+    /// Put the files that were copied on the computer on the Mac's clipboard.
+    /// Answered with `TookFiles`.
+    TakeFiles,
     /// Answer to `WantPaste`: see `Clip`. None if there's nothing.
     Paste {
         id: u32,
@@ -95,6 +99,11 @@ pub enum FromSession {
         clip: Clip,
         data: String,
     },
+    /// `TakeFiles` is done. This is the Mac's clipboard's change count after it, or
+    /// None if it failed.
+    TookFiles {
+        count: Option<isize>,
+    },
     /// Someone pastes there. Answered with `Paste`.
     WantPaste {
         id: u32,
@@ -119,6 +128,9 @@ pub enum Clip {
     Text,
     /// In base64.
     Png,
+    /// To the computer, their URLs, each ended by CR LF. From it there's no data:
+    /// see `TakeFiles`.
+    Files,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

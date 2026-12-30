@@ -20,6 +20,7 @@
 #include <freerdp/channels/rdpgfx.h>
 #include <freerdp/client.h>
 #include <freerdp/client/channels.h>
+#include <freerdp/client/client_cliprdr_file.h>
 #include <freerdp/client/cliprdr.h>
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/disp.h>
@@ -29,7 +30,9 @@
 #include <freerdp/event.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/graphics.h>
+#include <freerdp/utils/cliprdr_utils.h>
 
+#include <winpr/clipboard.h>
 #include <winpr/crt.h>
 #include <winpr/input.h>
 #include <winpr/string.h>
@@ -82,7 +85,15 @@ struct PrContext
 
 	CliprdrClientContext* clip; /* session loop's thread only */
 	/* Set on any thread, read on the session loop's. */
-	atomic_bool clip_ready, clip_has_text, clip_has_picture, clip_offer;
+	atomic_bool clip_ready, clip_has_text, clip_has_picture, clip_has_files, clip_offer;
+	atomic_bool clip_take;
+	/* FreeRDP's part of copying files. */
+	CliprdrFileContext* files;
+	/* The list of files copied on the computer, as it came. Hold files_lock. */
+	CRITICAL_SECTION files_lock;
+	BOOL files_lock_ready;
+	BYTE* file_list;
+	size_t file_list_size;
 	/* What to fetch of the computer's latest copy; a format of 0 is nothing.
 	 * The clipboard channel's thread only. */
 	UINT32 fetch_format;
@@ -497,22 +508,108 @@ static void pr_add_input(PrContext* pc, PrInput in)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Clipboard: text and pictures. Either side says what it has when something
+/* Clipboard: text, pictures and files. Either side says what it has when something
  * is copied, and hands it over when asked. The callbacks run on the channel's
  * thread. */
 
 /* The id this client gives its "PNG" format; registered ids are 0xC000 up. */
 #define PR_FORMAT_PNG 0xC0D0
-/* Pictures bigger than this aren't copied either way. */
-#define PR_CLIP_MAX_PICTURE (64u * 1024u * 1024u)
+#define PR_FORMAT_FILES 0xC0D1
+/* A registered format, which has this name on every computer. */
+#define PR_FILES_NAME "FileGroupDescriptorW"
+#define PR_URIS "text/uri-list"
+/* Pictures and lists of files bigger than this aren't copied either way. */
+#define PR_CLIP_MAX (64u * 1024u * 1024u)
+
+/* FreeRDP's handlers for files need `custom` for themselves. */
+static PrContext* pr_of_clip(CliprdrClientContext* clip)
+{
+	return (PrContext*)cliprdr_file_context_get_context((CliprdrFileContext*)clip->custom);
+}
+
+/* Keeps the list of files copied on the computer; takes data. */
+static void pr_set_file_list(PrContext* pc, BYTE* data, size_t size)
+{
+	EnterCriticalSection(&pc->files_lock);
+	free(pc->file_list);
+	pc->file_list = data;
+	pc->file_list_size = size;
+	LeaveCriticalSection(&pc->files_lock);
+}
+
+typedef struct
+{
+	BYTE* data;
+	size_t size;
+} PrFileList;
+
+static const void* pr_get_file_list(void* user, const char* format, size_t* size)
+{
+	const PrFileList* list = (const PrFileList*)user;
+	if (strcmp(format, PR_FILES_NAME) != 0)
+		return NULL;
+	*size = list->size;
+	return list->data;
+}
+
+/* Session loop's thread only, as the channel must not close meanwhile. */
+static void pr_do_take_files(PrContext* pc)
+{
+	PrFileList list = { 0 };
+	EnterCriticalSection(&pc->files_lock);
+	list.data = pc->file_list;
+	list.size = pc->file_list_size;
+	pc->file_list = NULL;
+	pc->file_list_size = 0;
+	LeaveCriticalSection(&pc->files_lock);
+	const char* types[] = { PR_URIS };
+	const BOOL ok = list.data && cliprdr_file_context_set_local_clipboard_data(
+	                                 pc->files, pr_get_file_list, &list, types, 1);
+	free(list.data);
+	if (pc->cb.took_files)
+		pc->cb.took_files(pc->cb.user, ok);
+}
+
+/* Makes the list for the computer from the files' URLs, and lets it read those
+ * files. */
+static BYTE* pr_make_file_list(PrContext* pc, const BYTE* uris, size_t uris_size, size_t* size)
+{
+	BYTE* data = NULL;
+	UINT32 length = 0, files_size = 0;
+	FILEDESCRIPTORW* files = NULL;
+	wClipboard* clipboard = uris_size <= PR_CLIP_MAX ? ClipboardCreate() : NULL;
+	if (!clipboard)
+		return NULL;
+	if (cliprdr_file_context_update_client_data(pc->files, (const char*)uris, uris_size) &&
+	    ClipboardSetData(clipboard, ClipboardRegisterFormat(clipboard, PR_URIS), uris,
+	                     (UINT32)uris_size))
+		files = (FILEDESCRIPTORW*)ClipboardGetData(
+		    clipboard, ClipboardRegisterFormat(clipboard, PR_FILES_NAME), &files_size);
+	if (files && files_size >= sizeof(FILEDESCRIPTORW) &&
+	    cliprdr_serialize_file_list_ex(cliprdr_file_context_remote_get_flags(pc->files), files,
+	                                   files_size / sizeof(FILEDESCRIPTORW), &data,
+	                                   &length) != CHANNEL_RC_OK)
+	{
+		free(data);
+		data = NULL;
+	}
+	free(files);
+	ClipboardDestroy(clipboard);
+	*size = length;
+	return data;
+}
 
 /* Tells the server what the app's clipboard holds, if that changed. Session
  * loop's thread only. */
 static void pr_service_clip(PrContext* pc)
 {
-	if (!pc->clip || !atomic_load(&pc->clip_ready) || !atomic_exchange(&pc->clip_offer, false))
+	if (!pc->clip || !atomic_load(&pc->clip_ready))
 		return;
-	CLIPRDR_FORMAT formats[3] = { 0 };
+	if (atomic_exchange(&pc->clip_take, false))
+		pr_do_take_files(pc);
+	if (!atomic_exchange(&pc->clip_offer, false))
+		return;
+	CLIPRDR_FORMAT formats[4] = { 0 };
 	UINT32 n = 0;
 	if (atomic_load(&pc->clip_has_text))
 		formats[n++].formatId = CF_UNICODETEXT;
@@ -521,6 +618,11 @@ static void pr_service_clip(PrContext* pc)
 		formats[n++].formatId = CF_DIB;
 		formats[n++] = (CLIPRDR_FORMAT){ .formatId = PR_FORMAT_PNG, .formatName = "PNG" };
 	}
+	/* Only if the server can copy files. */
+	if (atomic_load(&pc->clip_has_files) && cliprdr_file_context_current_flags(pc->files) != 0)
+		formats[n++] =
+		    (CLIPRDR_FORMAT){ .formatId = PR_FORMAT_FILES, .formatName = PR_FILES_NAME };
+	(void)cliprdr_file_context_notify_new_client_format_list(pc->files);
 	CLIPRDR_FORMAT_LIST list = { 0 };
 	list.common.msgType = CB_FORMAT_LIST;
 	list.numFormats = n;
@@ -529,15 +631,32 @@ static void pr_service_clip(PrContext* pc)
 		LOG("clipboard: couldn't offer");
 }
 
+static UINT pr_clip_server_capabilities(CliprdrClientContext* clip,
+                                        const CLIPRDR_CAPABILITIES* caps)
+{
+	PrContext* pc = pr_of_clip(clip);
+	const BYTE* at = (const BYTE*)caps->capabilitySets;
+	(void)cliprdr_file_context_remote_set_flags(pc->files, 0);
+	for (UINT32 i = 0; i < caps->cCapabilitiesSets; i++)
+	{
+		const CLIPRDR_CAPABILITY_SET* set = (const CLIPRDR_CAPABILITY_SET*)at;
+		if (set->capabilitySetType == CB_CAPSTYPE_GENERAL)
+			(void)cliprdr_file_context_remote_set_flags(
+			    pc->files, ((const CLIPRDR_GENERAL_CAPABILITY_SET*)set)->generalFlags);
+		at += set->capabilitySetLength;
+	}
+	return CHANNEL_RC_OK;
+}
+
 static UINT pr_clip_monitor_ready(CliprdrClientContext* clip, const CLIPRDR_MONITOR_READY* ready)
 {
 	WINPR_UNUSED(ready);
-	PrContext* pc = (PrContext*)clip->custom;
+	PrContext* pc = pr_of_clip(clip);
 	CLIPRDR_GENERAL_CAPABILITY_SET general = { 0 };
 	general.capabilitySetType = CB_CAPSTYPE_GENERAL;
 	general.capabilitySetLength = CB_CAPSTYPE_GENERAL_LEN;
 	general.version = CB_CAPS_VERSION_2;
-	general.generalFlags = CB_USE_LONG_FORMAT_NAMES;
+	general.generalFlags = CB_USE_LONG_FORMAT_NAMES | cliprdr_file_context_current_flags(pc->files);
 	CLIPRDR_CAPABILITIES caps = { 0 };
 	caps.cCapabilitiesSets = 1;
 	caps.capabilitySets = (CLIPRDR_CAPABILITY_SET*)&general;
@@ -565,7 +684,10 @@ static UINT pr_clip_fetch(PrContext* pc, CliprdrClientContext* clip)
 
 static UINT pr_clip_server_format_list(CliprdrClientContext* clip, const CLIPRDR_FORMAT_LIST* list)
 {
-	PrContext* pc = (PrContext*)clip->custom;
+	PrContext* pc = pr_of_clip(clip);
+	/* What was copied before can't be fetched any more. */
+	(void)cliprdr_file_context_notify_new_server_format_list(pc->files);
+	pr_set_file_list(pc, NULL, 0);
 	CLIPRDR_FORMAT_LIST_RESPONSE response = { 0 };
 	response.common.msgType = CB_FORMAT_LIST_RESPONSE;
 	response.common.msgFlags = CB_RESPONSE_OK;
@@ -574,7 +696,7 @@ static UINT pr_clip_server_format_list(CliprdrClientContext* clip, const CLIPRDR
 		return rc;
 
 	BOOL text = FALSE;
-	UINT32 png = 0, dib = 0;
+	UINT32 png = 0, dib = 0, files = 0;
 	for (UINT32 i = 0; i < list->numFormats; i++)
 	{
 		const CLIPRDR_FORMAT* f = &list->formats[i];
@@ -584,11 +706,17 @@ static UINT pr_clip_server_format_list(CliprdrClientContext* clip, const CLIPRDR
 			dib = f->formatId;
 		else if (f->formatName && strcmp(f->formatName, "PNG") == 0)
 			png = f->formatId;
+		else if (f->formatName && strcmp(f->formatName, PR_FILES_NAME) == 0 &&
+		         cliprdr_file_context_current_flags(pc->files) != 0)
+			files = f->formatId;
 	}
 	/* Text that comes with a picture, such as cells of a spreadsheet, is what
 	 * the user is after. */
-	pc->fetch_format = text ? CF_UNICODETEXT : png ? png : dib;
-	pc->fetch_kind = text ? PR_CLIP_TEXT : png ? PR_CLIP_PNG : PR_CLIP_DIB;
+	pc->fetch_format = files ? files : text ? CF_UNICODETEXT : png ? png : dib;
+	pc->fetch_kind = files  ? PR_CLIP_FILES
+	                 : text ? PR_CLIP_TEXT
+	                 : png  ? PR_CLIP_PNG
+	                        : PR_CLIP_DIB;
 	/* Answers don't say which format they carry: if one is still due, skip it
 	 * when it comes and ask for this copy then. */
 	pc->fetch_stale = pc->fetch_waiting;
@@ -598,7 +726,7 @@ static UINT pr_clip_server_format_list(CliprdrClientContext* clip, const CLIPRDR
 static UINT pr_clip_server_data_response(CliprdrClientContext* clip,
                                          const CLIPRDR_FORMAT_DATA_RESPONSE* response)
 {
-	PrContext* pc = (PrContext*)clip->custom;
+	PrContext* pc = pr_of_clip(clip);
 	if (!pc->fetch_waiting)
 		return CHANNEL_RC_OK;
 	pc->fetch_waiting = FALSE;
@@ -618,10 +746,18 @@ static UINT pr_clip_server_data_response(CliprdrClientContext* clip,
 		while (size < max && (data[size] || data[size + 1]))
 			size += 2;
 	}
-	else if (size > PR_CLIP_MAX_PICTURE)
+	else if (size > PR_CLIP_MAX)
 	{
-		LOG("clipboard: the picture is too big");
+		LOG("clipboard: what was copied is too big");
 		return CHANNEL_RC_OK;
+	}
+	if (pc->fetch_kind == PR_CLIP_FILES)
+	{
+		BYTE* copy = size > 0 ? malloc(size) : NULL;
+		if (!copy)
+			return CHANNEL_RC_OK;
+		memcpy(copy, data, size);
+		pr_set_file_list(pc, copy, size);
 	}
 	if (size > 0)
 		pc->cb.copied(pc->cb.user, pc->fetch_kind, data, size);
@@ -631,7 +767,7 @@ static UINT pr_clip_server_data_response(CliprdrClientContext* clip,
 static UINT pr_clip_server_data_request(CliprdrClientContext* clip,
                                         const CLIPRDR_FORMAT_DATA_REQUEST* request)
 {
-	PrContext* pc = (PrContext*)clip->custom;
+	PrContext* pc = pr_of_clip(clip);
 	const UINT32 format = request->requestedFormatId;
 	const BOOL picture = format == CF_DIB || format == PR_FORMAT_PNG;
 	size_t size = 0;
@@ -651,7 +787,14 @@ static UINT pr_clip_server_data_request(CliprdrClientContext* clip,
 	}
 	else if (picture && atomic_load(&pc->clip_has_picture))
 		data = pc->cb.paste(pc->cb.user, format == CF_DIB ? PR_CLIP_DIB : PR_CLIP_PNG, &size);
-	if (data && (size > UINT32_MAX || (picture && size > PR_CLIP_MAX_PICTURE)))
+	else if (format == PR_FORMAT_FILES && atomic_load(&pc->clip_has_files))
+	{
+		size_t uris_size = 0;
+		BYTE* uris = pc->cb.paste(pc->cb.user, PR_CLIP_FILES, &uris_size);
+		data = uris ? pr_make_file_list(pc, uris, uris_size, &size) : NULL;
+		free(uris);
+	}
+	if (data && (size > UINT32_MAX || (picture && size > PR_CLIP_MAX)))
 	{
 		free(data);
 		data = NULL;
@@ -717,7 +860,9 @@ static void pr_on_channel_connected(void* context, const ChannelConnectedEventAr
 		pc->clip = (CliprdrClientContext*)e->pInterface;
 		pc->fetch_format = 0;
 		pc->fetch_waiting = pc->fetch_stale = FALSE;
-		pc->clip->custom = pc;
+		(void)cliprdr_file_context_clear(pc->files);
+		(void)cliprdr_file_context_init(pc->files, pc->clip); /* sets custom */
+		pc->clip->ServerCapabilities = pr_clip_server_capabilities;
 		pc->clip->MonitorReady = pr_clip_monitor_ready;
 		pc->clip->ServerFormatList = pr_clip_server_format_list;
 		pc->clip->ServerFormatDataRequest = pr_clip_server_data_request;
@@ -745,6 +890,9 @@ static void pr_on_channel_disconnected(void* context, const ChannelDisconnectedE
 	}
 	else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0)
 	{
+		/* Ends downloads, and takes their files off the disk. */
+		(void)cliprdr_file_context_uninit(pc->files, pc->clip);
+		pr_set_file_list(pc, NULL, 0);
 		pc->clip = NULL;
 		atomic_store(&pc->clip_ready, false);
 	}
@@ -921,6 +1069,13 @@ static void pr_client_free(freerdp* instance, rdpContext* context)
 	pc->input_lock_ready = FALSE;
 	free(pc->input);
 	pc->input = NULL;
+	cliprdr_file_context_free(pc->files);
+	pc->files = NULL;
+	free(pc->file_list);
+	pc->file_list = NULL;
+	if (pc->files_lock_ready)
+		DeleteCriticalSection(&pc->files_lock);
+	pc->files_lock_ready = FALSE;
 	pr_forget_sign_in(pc);
 	if (pc->wake)
 		(void)CloseHandle(pc->wake);
@@ -949,6 +1104,14 @@ PrContext* pr_new(int argc, char** argv, int video, const PrCallbacks* cb)
 	pc->resize_lock_ready = TRUE;
 	InitializeCriticalSection(&pc->input_lock);
 	pc->input_lock_ready = TRUE;
+	InitializeCriticalSection(&pc->files_lock);
+	pc->files_lock_ready = TRUE;
+	pc->files = cliprdr_file_context_new(pc);
+	if (!pc->files || !cliprdr_file_context_set_locally_available(pc->files, TRUE))
+	{
+		freerdp_client_context_free(context);
+		return NULL;
+	}
 
 	int status = freerdp_client_settings_parse_command_line(context->settings, argc, argv, FALSE);
 	if (status != 0 || !pc->wake || !pr_set_video(pc, video && !atomic_load(&g_no_video)))
@@ -1134,8 +1297,15 @@ void pr_resize(PrContext* pc, uint32_t width, uint32_t height, uint32_t scale)
 	(void)SetEvent(pc->wake);
 }
 
-void pr_offer_clip(PrContext* pc, int has_text, int has_picture)
+void pr_take_files(PrContext* pc)
 {
+	atomic_store(&pc->clip_take, true);
+	(void)SetEvent(pc->wake);
+}
+
+void pr_offer_clip(PrContext* pc, int has_text, int has_picture, int has_files)
+{
+	atomic_store(&pc->clip_has_files, has_files != 0);
 	atomic_store(&pc->clip_has_text, has_text != 0);
 	atomic_store(&pc->clip_has_picture, has_picture != 0);
 	atomic_store(&pc->clip_offer, true);

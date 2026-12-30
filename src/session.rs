@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use objc2_app_kit::NSPasteboard;
 
 use crate::dib;
 use crate::frame;
@@ -282,6 +283,8 @@ unsafe extern "C" fn on_copied(user: *mut c_void, kind: PrClip, data: *const c_v
         }
         native::PR_CLIP_PNG => picture::is_png(data).then(|| (Clip::Png, BASE64.encode(data))),
         native::PR_CLIP_DIB => picture::dib_to_png(data).map(|png| (Clip::Png, BASE64.encode(png))),
+        // The list stays here until the app wants it.
+        native::PR_CLIP_FILES => Some((Clip::Files, String::new())),
         _ => None,
     };
     match copied {
@@ -290,13 +293,18 @@ unsafe extern "C" fn on_copied(user: *mut c_void, kind: PrClip, data: *const c_v
     }
 }
 
+unsafe extern "C" fn on_took_files(user: *mut c_void, ok: c_int) {
+    let count = (ok != 0).then(|| NSPasteboard::generalPasteboard().changeCount());
+    unsafe { state(user) }.send(&FromSession::TookFiles { count });
+}
+
 /// Asks the app, and waits for a while. This is the clipboard's own thread.
 unsafe extern "C" fn on_paste(user: *mut c_void, kind: PrClip, size: *mut usize) -> *mut c_void {
     let state = unsafe { state(user) };
-    let clip = if kind == native::PR_CLIP_TEXT {
-        Clip::Text
-    } else {
-        Clip::Png
+    let clip = match kind {
+        native::PR_CLIP_TEXT => Clip::Text,
+        native::PR_CLIP_FILES => Clip::Files,
+        _ => Clip::Png,
     };
     let pastes = state.pastes.lock().unwrap();
     let id = state.pasted.fetch_add(1, Ordering::Relaxed) as u32;
@@ -315,6 +323,7 @@ unsafe extern "C" fn on_paste(user: *mut c_void, kind: PrClip, size: *mut usize)
             let text = dib::to_windows_lines(&data);
             Some(text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>())
         }
+        native::PR_CLIP_FILES => Some(data.into_bytes()),
         native::PR_CLIP_DIB => picture::png_to_dib(&BASE64.decode(data).ok()?),
         _ => BASE64.decode(data).ok(),
     });
@@ -386,7 +395,10 @@ fn read_messages(
             ToSession::AuthReply { ok: false, .. } => {
                 let _ = replies.send(Reply::Cancel);
             }
-            ToSession::Offer { text, picture } => unsafe { native::pr_offer_clip(pc, text as c_int, picture as c_int) },
+            ToSession::Offer { text, picture, files } => unsafe {
+                native::pr_offer_clip(pc, text as c_int, picture as c_int, files as c_int)
+            },
+            ToSession::TakeFiles => unsafe { native::pr_take_files(pc) },
             ToSession::Paste { id, data } => {
                 let _ = pastes.send((id, data));
             }
@@ -481,6 +493,7 @@ pub fn main() -> ! {
         pointer: Some(on_pointer),
         copied: Some(on_copied),
         paste: Some(on_paste),
+        took_files: Some(on_took_files),
     };
 
     // FreeRDP may write to its arguments.
@@ -497,6 +510,14 @@ pub fn main() -> ! {
     CONTEXT.store(pc, Ordering::Release);
     std::thread::spawn(move || read_messages(state, stdin, sender, paster));
 
+    // The main thread is for what macOS does there, which copying files needs.
+    std::thread::spawn(move || run(state));
+    dispatch2::dispatch_main()
+}
+
+/// Until the session ends, and with it the process.
+fn run(state: &State) -> ! {
+    let pc = CONTEXT.load(Ordering::Acquire);
     let code = unsafe { native::pr_run(pc) };
     let info = unsafe { native::pr_error_info(pc) };
     let name = |code: u32, name: unsafe extern "C" fn(u32) -> *const c_char| match code {

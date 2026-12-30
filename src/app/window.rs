@@ -373,6 +373,7 @@ impl Session {
             }
             Some(FromSession::Auth { username, domain }) => self.on_auth(username, domain),
             Some(FromSession::Copied { clip, data }) => self.clipboard.copied(self, clip, data),
+            Some(FromSession::TookFiles { count }) => self.clipboard.took_files(count),
             Some(FromSession::WantPaste { id: paste, clip }) => {
                 if let Some(session) = find(id) {
                     self.clipboard.wanted(&session, paste, clip);
@@ -628,6 +629,7 @@ impl Session {
         if self.connection.take().is_none() && matches!(self.state(), State::Ended(_)) {
             return;
         }
+        self.clipboard.ended();
         let title = ending.as_ref().map_or("Disconnected", |e| e.title);
         self.set_state(State::Ended(title.to_string()));
         self.view.set_pointer(None);
