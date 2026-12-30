@@ -61,6 +61,8 @@ unsafe extern "C" {
     pub fn pr_key(pc: *mut PrContext, down: c_int, repeat: c_int, key: u32);
     pub fn pr_mouse(pc: *mut PrContext, flags: u16, x: u16, y: u16);
     pub fn pr_mouse_ext(pc: *mut PrContext, flags: u16, x: u16, y: u16);
+    pub fn pr_text(pc: *mut PrContext, utf16: *const u16, len: usize);
+    pub fn pr_can_type(pc: *mut PrContext, utf16: *const u16, len: usize) -> c_int;
     pub fn pr_locks(pc: *mut PrContext, flags: u32);
 }
 

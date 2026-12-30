@@ -262,8 +262,12 @@ impl Keyboard {
 pub fn is_reserved(key: &str, flags: u64) -> bool {
     match key.to_lowercase().as_str() {
         "q" | "h" | "m" | "w" | "," | "`" => flags & flag::CONTROL == 0,
-        // The Mac's shortcut for full screen.
-        "f" => flags & flag::CONTROL != 0,
+        // Between tabs: Shift+Cmd+[ and ].
+        "{" | "}" => flags & flag::CONTROL == 0,
+        // The Mac's shortcut for full screen, and the Overview.
+        "f" | "o" => flags & flag::CONTROL != 0,
+        // Type the desktop login.
+        "l" => flags & flag::OPTION != 0 && flags & flag::CONTROL == 0,
         _ => false,
     }
 }

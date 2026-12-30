@@ -114,15 +114,15 @@ fn reap(child: &Mutex<Child>) {
 }
 
 /// Where a session's log goes: the place Console looks in.
-pub fn log_path(host: &str) -> PathBuf {
+pub fn log_path(name: &str) -> PathBuf {
     let safe = |c: char| {
-        if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
+        if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
             c
         } else {
             '_'
         }
     };
-    let name: String = host.trim_start_matches('.').chars().map(safe).take(80).collect();
+    let name: String = name.trim_start_matches('.').chars().map(safe).take(80).collect();
     let home = std::env::home_dir().unwrap_or_else(std::env::temp_dir);
     home.join("Library/Logs/PlainRDP").join(format!("{name}.log"))
 }

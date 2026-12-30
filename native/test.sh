@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds session.c with the libraries from build-deps.sh, and runs test.c.
+# Builds session.c with the libraries from build-deps.sh, and runs test.c. Also
+# builds the pretend computer that `cargo test` connects to, .build/test-server.
 set -euo pipefail
 cd "$(dirname "$0")"
 export MACOSX_DEPLOYMENT_TARGET=14.0
@@ -11,11 +12,12 @@ for f in AppKit AudioToolbox AVFoundation Carbon CoreAudio CoreFoundation CoreMe
     CoreVideo Foundation IOKit UniformTypeIdentifiers VideoToolbox; do
     frameworks+=(-framework "$f")
 done
-xcrun clang -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-deprecated-declarations \
-    -isystem deps/include/freerdp3 -isystem deps/include/winpr3 \
-    test.c session.c deps/lib/libfreerdp-client3.a deps/lib/libfreerdp3.a \
-    deps/lib/libwinpr3.a deps/lib/libssl.a deps/lib/libcrypto.a \
-    "${frameworks[@]}" -lz -o $test
+common=(-std=gnu11 -O1 -Wall -Wextra -Werror -Wno-deprecated-declarations
+    -isystem deps/include/freerdp3 -isystem deps/include/winpr3)
+core=(deps/lib/libfreerdp3.a deps/lib/libwinpr3.a deps/lib/libssl.a deps/lib/libcrypto.a
+    "${frameworks[@]}" -lz)
+xcrun clang "${common[@]}" test.c session.c deps/lib/libfreerdp-client3.a "${core[@]}" -o $test
+xcrun clang "${common[@]}" test-server.c deps/lib/libfreerdp-server3.a "${core[@]}" -o .build/test-server
 
 # Everything it loads has to come with macOS.
 otool -L $test
