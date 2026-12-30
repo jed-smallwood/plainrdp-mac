@@ -400,15 +400,22 @@ impl Session {
         if !username.is_empty() {
             (p.username, p.domain) = (username, domain);
         }
-        let saved = if self.refused.get() {
-            None
-        } else {
-            keychain::password(&p)
-        };
-        match saved {
-            Some(password) => self.reply(&p, password),
-            None => self.ask(&p),
+        if self.refused.get() {
+            return self.ask(&p);
         }
+        // macOS may ask the user first, and the app mustn't freeze meanwhile.
+        let (id, attempt) = (self.id, self.attempt.get());
+        std::thread::spawn(move || {
+            let saved = keychain::password(&p);
+            on_main(move || {
+                let session = find(id).filter(|s| s.attempt.get() == attempt && s.state() == State::Connecting);
+                let Some(session) = session else { return };
+                match saved {
+                    Some(password) => session.reply(&p, password),
+                    None => session.ask(&p),
+                }
+            });
+        });
     }
 
     fn reply(&self, account: &Profile, password: String) {
