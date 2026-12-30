@@ -56,6 +56,9 @@ PlainRDP needs macOS 14 or newer.
    notarized by Apple. Go to System Settings › Privacy & Security and click **Open
    Anyway**. On a Mac that your employer manages, ask them first.
 
+Saved passwords belong to the exact version that saved them, also because of that.
+After an update, macOS asks for each one the first time: choose **Always Allow**.
+
 ## In a session
 
 | On the Mac | In the session |
