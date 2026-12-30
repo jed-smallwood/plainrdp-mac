@@ -47,6 +47,13 @@ pub enum ToSession {
         password: String,
         domain: String,
     },
+    /// Type this, and maybe Enter; but nothing at all if some of it, or of
+    /// `also`, can't be typed.
+    Type {
+        text: String,
+        enter: bool,
+        also: String,
+    },
     Disconnect,
 }
 
@@ -73,6 +80,8 @@ pub enum FromSession {
         username: String,
         domain: String,
     },
+    /// Something to type can't be.
+    CantType,
     /// The session is over. Names are FreeRDP's, such as
     /// "ERRCONNECT_LOGON_FAILURE" and "ERRINFO_LOGOFF_BY_USER".
     Ended {

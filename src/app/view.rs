@@ -5,8 +5,10 @@ use std::rc::{Rc, Weak};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSCursor, NSEvent, NSEventModifierFlags, NSImage, NSTrackingArea, NSTrackingAreaOptions, NSView};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSCursor, NSEvent, NSEventModifierFlags, NSImage, NSMenuItem, NSTrackingArea, NSTrackingAreaOptions, NSView,
+};
 use objc2_core_foundation::{CFData, CFRetained};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColor, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
@@ -45,6 +47,8 @@ const PER_POINT: f64 = 4.0;
 pub struct Ivars {
     session: RefCell<Weak<Session>>,
     keyboard: RefCell<Keyboard>,
+    /// What's shown, for the Overview.
+    image: RefCell<Option<CFRetained<CGImage>>>,
     /// The desktop's size.
     desktop: Cell<(u32, u32)>,
     cursor: RefCell<Option<Retained<NSCursor>>>,
@@ -234,6 +238,32 @@ define_class!(
             let keys = self.ivars().keyboard.borrow_mut().windows_key();
             self.send_keys(keys);
         }
+
+        #[unsafe(method(typeDesktopLogin:))]
+        fn type_desktop_login(&self, _: Option<&AnyObject>) {
+            if let Some(session) = self.session() {
+                session.type_desktop_login();
+            }
+        }
+
+        #[unsafe(method(disconnectSession:))]
+        fn disconnect_session(&self, _: Option<&AnyObject>) {
+            if let Some(session) = self.session() {
+                session.close();
+            }
+        }
+
+        #[unsafe(method(showSessionLog:))]
+        fn show_session_log(&self, _: Option<&AnyObject>) {
+            if let Some(session) = self.session() {
+                super::window::show_log(&session.name());
+            }
+        }
+
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            self.offers(item)
+        }
     }
 );
 
@@ -264,6 +294,16 @@ impl DesktopView {
             && self.session().is_some_and(|s| s.is_connected())
     }
 
+    /// Whether a menu item does something now.
+    fn offers(&self, item: &NSMenuItem) -> bool {
+        let Some(session) = self.session() else { return false };
+        match item.action() {
+            Some(a) if a == sel!(typeDesktopLogin:) => session.is_connected() && session.has_desktop_login(),
+            Some(a) if a == sel!(sendCtrlAltDel:) || a == sel!(pressWindowsKey:) => session.is_connected(),
+            _ => true,
+        }
+    }
+
     // -- Picture ---------------------------------------------------------------
 
     /// Shows what the session has drawn.
@@ -279,6 +319,11 @@ impl DesktopView {
         let contents: &AnyObject = (*image).as_ref();
         unsafe { layer.setContents(Some(contents)) };
         CATransaction::commit();
+        *self.ivars().image.borrow_mut() = Some(image);
+    }
+
+    pub fn image(&self) -> Option<CFRetained<CGImage>> {
+        self.ivars().image.borrow().clone()
     }
 
     /// Where the desktop is in the view, and how many points a pixel takes.

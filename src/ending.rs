@@ -6,6 +6,19 @@ pub struct Ending {
     pub message: String,
 }
 
+/// Whether signing in was what failed, so that a saved password isn't tried
+/// again: that could lock the account.
+pub fn is_refusal(error: &str) -> bool {
+    [
+        "LOGON_FAILURE",
+        "WRONG_PASSWORD",
+        "AUTHENTICATION_FAILED",
+        "FRESH_CREDENTIALS_REQUIRED",
+    ]
+    .iter()
+    .any(|n| error.contains(n))
+}
+
 /// Maps FreeRDP's error, such as ERRCONNECT_LOGON_FAILURE, and the server's
 /// reason, such as ERRINFO_IDLE_TIMEOUT. `connected` says the desktop was
 /// already open. None if there's nothing to say, such as after signing out.
@@ -64,7 +77,11 @@ pub fn classify(error: &str, info: &str, connected: bool, host: &str) -> Option<
         )
     } else if because(&["DISCONNECTED_BY_OTHER_CONNECTION"]) {
         ("Disconnected", "The desktop was opened from another computer.".into())
-    } else if because(&["IDLE_TIMEOUT"]) {
+    } else if because(&["SERVER_SHUTDOWN"]) {
+        ("Disconnected", format!("{host} is shutting down."))
+    } else if because(&["SERVER_REBOOT"]) {
+        ("Disconnected", format!("{host} is restarting."))
+    } else if because(&["IDLE_TIMEOUT", "IDLE_SESSION_LIMIT"]) {
         (
             "Disconnected",
             format!("{host} ended the session because it wasn’t being used."),

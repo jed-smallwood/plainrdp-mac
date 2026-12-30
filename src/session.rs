@@ -29,6 +29,9 @@ const LAST_WORDS: Duration = Duration::from_secs(5);
 /// Largest side of a pointer.
 const MAX_POINTER: u32 = 384;
 
+/// The Mac's code for the Return key.
+const RETURN: u32 = 0x24;
+
 /// FreeRDP's VERIFY_CERT_FLAG_MISMATCH.
 const CERT_MISMATCH: u32 = 0x80;
 
@@ -266,7 +269,7 @@ unsafe extern "C" fn on_paste(_: *mut c_void, _: c_int, _: *mut usize) -> *mut c
 
 /// Passes on what the app says until it closes the pipe, which also happens
 /// if it crashes. Then the session ends, whatever FreeRDP is doing.
-fn read_messages(mut stdin: impl BufRead, replies: Sender<Reply>) {
+fn read_messages(state: &State, mut stdin: impl BufRead, replies: Sender<Reply>) {
     let pc = CONTEXT.load(Ordering::Acquire);
     let mut line = String::new();
     loop {
@@ -312,6 +315,22 @@ fn read_messages(mut stdin: impl BufRead, replies: Sender<Reply>) {
             }
             ToSession::AuthReply { ok: false, .. } => {
                 let _ = replies.send(Reply::Cancel);
+            }
+            ToSession::Type { text, enter, also } => {
+                let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+                let (text, also) = (utf16(&text), utf16(&also));
+                let can = |t: &[u16]| t.is_empty() || unsafe { native::pr_can_type(pc, t.as_ptr(), t.len()) } != 0;
+                if !can(&text) || !can(&also) {
+                    eprintln!("plainrdp: some of it can't be typed, so nothing was");
+                    state.send(&FromSession::CantType);
+                    continue;
+                }
+                unsafe { native::pr_text(pc, text.as_ptr(), text.len()) };
+                if enter {
+                    for down in [1, 0] {
+                        unsafe { native::pr_key(pc, down, 0, RETURN) };
+                    }
+                }
             }
             ToSession::Disconnect => break,
             ToSession::Start { .. } => {}
@@ -399,7 +418,7 @@ pub fn main() -> ! {
         std::process::exit(2);
     }
     CONTEXT.store(pc, Ordering::Release);
-    std::thread::spawn(move || read_messages(stdin, sender));
+    std::thread::spawn(move || read_messages(state, stdin, sender));
 
     let code = unsafe { native::pr_run(pc) };
     let info = unsafe { native::pr_error_info(pc) };

@@ -4,8 +4,8 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSModalResponse, NSSecureTextField,
-    NSTextField, NSView, NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSButton, NSControlStateValueOn,
+    NSModalResponse, NSSecureTextField, NSTextField, NSView, NSWindow,
 };
 use objc2_foundation::{NSString, ns_string};
 
@@ -70,27 +70,44 @@ pub fn certificate(
     }
 }
 
-/// `done` gets the user name and password, or None if cancelled.
+pub struct SignIn {
+    pub username: String,
+    pub password: String,
+    /// Keep the password in the keychain if it's right.
+    pub remember: bool,
+}
+
+/// `done` gets None if cancelled.
 pub fn sign_in(
     mtm: MainThreadMarker,
     window: &NSWindow,
-    host: &str,
+    name: &str,
     username: &str,
-    done: impl Fn(Option<(String, String)>) + 'static,
+    wrong: bool,
+    done: impl Fn(Option<SignIn>) + 'static,
 ) -> Retained<NSWindow> {
     let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(&format!("Sign in to “{host}”")));
-    alert.setInformativeText(ns_string!("Use DOMAIN\\name for a domain account."));
+    alert.setMessageText(&NSString::from_str(&format!("Sign in to “{name}”")));
+    alert.setInformativeText(if wrong {
+        ns_string!("The user name or password wasn’t right. Try again.")
+    } else {
+        ns_string!("Use DOMAIN\\name for a domain account.")
+    });
     alert.addButtonWithTitle(ns_string!("Sign In"));
     alert.addButtonWithTitle(ns_string!("Cancel"));
 
     let name = NSTextField::textFieldWithString(&NSString::from_str(username), mtm);
     name.setPlaceholderString(Some(ns_string!("User name")));
-    name.setFrame(rect(0.0, 32.0, 260.0, 24.0));
+    name.setFrame(rect(0.0, 58.0, 260.0, 24.0));
     let password = NSSecureTextField::new(mtm);
     password.setPlaceholderString(Some(ns_string!("Password")));
-    password.setFrame(rect(0.0, 0.0, 260.0, 24.0));
-    let fields = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, 260.0, 56.0));
+    password.setFrame(rect(0.0, 26.0, 260.0, 24.0));
+    let remember = unsafe {
+        NSButton::checkboxWithTitle_target_action(ns_string!("Remember password in my keychain"), None, None, mtm)
+    };
+    remember.setFrame(rect(0.0, 0.0, 260.0, 18.0));
+    let fields = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, 260.0, 82.0));
+    fields.addSubview(&remember);
     fields.addSubview(&name);
     fields.addSubview(&password);
     unsafe {
@@ -104,7 +121,11 @@ pub fn sign_in(
 
     show(&alert, window, move |answer| {
         let ok = answer == NSAlertFirstButtonReturn;
-        done(ok.then(|| (name.stringValue().to_string(), password.stringValue().to_string())));
+        done(ok.then(|| SignIn {
+            username: name.stringValue().to_string().trim().to_string(),
+            password: password.stringValue().to_string(),
+            remember: remember.state() == NSControlStateValueOn,
+        }));
         password.setStringValue(ns_string!(""));
     })
 }

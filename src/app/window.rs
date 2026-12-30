@@ -8,27 +8,37 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSButton, NSColor, NSFont, NSLayoutAttribute, NSStackView, NSTextAlignment, NSTextField,
-    NSUserInterfaceLayoutOrientation, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSApplication, NSAutoresizingMaskOptions, NSButton, NSColor, NSEvent, NSEventModifierFlags, NSFont,
+    NSLayoutAttribute, NSStackView, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
+    NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
+    NSWorkspace,
 };
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSNotification, NSObject, NSSize, NSString, NSURL, ns_string};
 
 use super::connection::{self, Connection};
 use super::view::DesktopView;
-use super::{new_window, prompts};
+use super::{MainOnly, avatar, keychain, later, library, new_window, on_main, prompts, proton, ui};
+use crate::args;
 use crate::ending::{self, Ending};
 use crate::frame::Reader;
 use crate::ipc::{FromSession, Pointer, ToSession};
+use crate::managers::{self, Manager};
+use crate::profile::{self, DesktopLogin, Profile, ScreenMode};
 
 /// How long the window has to keep its size before the desktop follows.
 const RESIZE_DELAY: Duration = Duration::from_millis(300);
 /// The least time between two pictures.
 const FRAME_TIME: Duration = Duration::from_millis(8);
+/// The same, for one that's only in the Overview.
+const HIDDEN_FRAME_TIME: Duration = Duration::from_millis(400);
+/// GNOME asks for the password on a second screen.
+const LOGIN_PAUSE: Duration = Duration::from_millis(1500);
 const MIN_SIDE: u32 = 200;
 const MAX_SIDE: u32 = 8192;
 const MAX_POINTER: u32 = 384;
@@ -39,13 +49,61 @@ thread_local! {
     static LAST: Cell<u32> = const { Cell::new(0) };
 }
 
-fn find(id: u32) -> Option<Rc<Session>> {
+pub fn find(id: u32) -> Option<Rc<Session>> {
     OPEN.with_borrow(|open| open.get(&id).cloned())
 }
 
+pub fn all() -> Vec<Rc<Session>> {
+    OPEN.with_borrow(|open| open.values().cloned().collect())
+}
+
+/// The session of a connection (see `Profile::key`).
+pub fn of(key: &str) -> Option<Rc<Session>> {
+    all().into_iter().find(|s| s.profile.borrow().key() == key)
+}
+
+pub fn in_front(mtm: MainThreadMarker) -> Option<Rc<Session>> {
+    let key = NSApplication::sharedApplication(mtm).keyWindow()?;
+    all().into_iter().find(|s| s.window == key)
+}
+
+/// A connection was changed, or saved for the first time. Its session takes the
+/// new name; the rest applies when it connects again.
+pub fn saved(old_key: &str, p: &Profile) {
+    if let Some(session) = of(old_key) {
+        *session.profile.borrow_mut() = p.clone();
+        session.show_name();
+    }
+}
+
+/// Opens a connection's log. False if there's none.
+pub fn show_log(name: &str) -> bool {
+    let path = connection::log_path(name);
+    path.exists() && {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        NSWorkspace::sharedWorkspace().openURL(&url)
+    }
+}
+
+/// How a session is doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Connecting,
+    Connected,
+    /// And why, in a few words.
+    Ended(String),
+}
+
+/// A password that was typed, to keep once it has proved right.
+struct Typed {
+    account: Profile,
+    password: String,
+    remember: bool,
+}
+
 pub struct Session {
-    id: u32,
-    host: String,
+    pub id: u32,
+    profile: RefCell<Profile>,
     window: Retained<NSWindow>,
     view: Retained<DesktopView>,
     status: Status,
@@ -54,22 +112,33 @@ pub struct Session {
     connection: RefCell<Option<Connection>>,
     /// Counts connections, to tell messages of an earlier one.
     attempt: Cell<u32>,
-    connected: Cell<bool>,
+    state: RefCell<State>,
     was_connected: Cell<bool>,
     /// The user refused the certificate or cancelled signing in, and knows why it
     /// ended.
     cancelled: Cell<bool>,
+    /// A saved password was refused, so the user has to type one.
+    refused: Cell<bool>,
+    typed: RefCell<Option<Typed>>,
+    cant_type: Cell<bool>,
     picture: RefCell<Option<Reader>>,
     drawn: Cell<Option<Instant>>,
+    drawing: Cell<bool>,
     /// The size last asked for, with the scale.
     asked: Cell<(u32, u32, u32)>,
     resizes: Cell<u32>,
     sheet: RefCell<Option<Retained<NSWindow>>>,
-    username: RefCell<String>,
 }
 
-/// Opens a window and connects.
-pub fn open(mtm: MainThreadMarker, host: &str) {
+/// Shows a connection's session, or opens a window and connects.
+pub fn open(mtm: MainThreadMarker, p: &Profile) {
+    if let Some(session) = of(&p.key()) {
+        session.show();
+        if matches!(session.state(), State::Ended(_)) {
+            session.connect();
+        }
+        return;
+    }
     let id = LAST.get() + 1;
     LAST.set(id);
     let style = NSWindowStyleMask::Titled
@@ -77,7 +146,13 @@ pub fn open(mtm: MainThreadMarker, host: &str) {
         | NSWindowStyleMask::Miniaturizable
         | NSWindowStyleMask::Resizable;
     let window = new_window(mtm, NSSize::new(1280.0, 800.0), style);
-    window.setTitle(&NSString::from_str(host));
+    window.setTabbingIdentifier(ns_string!("sessions"));
+    window.setTabbingMode(if p.opens_in_tab() {
+        NSWindowTabbingMode::Preferred
+    } else {
+        NSWindowTabbingMode::Disallowed
+    });
+    window.setRestorable(false);
     window.setContentMinSize(NSSize::new(480.0, 320.0));
     window.center();
 
@@ -93,38 +168,92 @@ pub fn open(mtm: MainThreadMarker, host: &str) {
 
     let session = Rc::new(Session {
         id,
-        host: host.to_string(),
+        profile: RefCell::new(p.clone()),
         window,
         view,
         status,
         _delegate: delegate,
         connection: RefCell::default(),
         attempt: Cell::new(0),
-        connected: Cell::new(false),
+        state: RefCell::new(State::Connecting),
         was_connected: Cell::new(false),
         cancelled: Cell::new(false),
+        refused: Cell::new(false),
+        typed: RefCell::default(),
+        cant_type: Cell::new(false),
         picture: RefCell::default(),
         drawn: Cell::new(None),
+        drawing: Cell::new(false),
         asked: Cell::default(),
         resizes: Cell::new(0),
         sheet: RefCell::default(),
-        username: RefCell::default(),
     });
     session.view.set_session(&session);
+    let neighbour = all()
+        .into_iter()
+        .filter(|s| p.opens_in_tab() && s.profile.borrow().opens_in_tab() && !s.window.isMiniaturized())
+        .max_by_key(|s| s.id);
     OPEN.with_borrow_mut(|open| open.insert(id, session.clone()));
-    session.window.makeKeyAndOrderFront(None);
-    session.window.makeFirstResponder(Some(&session.view));
+    session.show_name();
+    if let Some(neighbour) = neighbour {
+        neighbour
+            .window
+            .addTabbedWindow_ordered(&session.window, NSWindowOrderingMode::Above);
+    }
+    session.show();
+    if p.screen != ScreenMode::Window {
+        session.window.toggleFullScreen(None);
+    }
     session.connect();
 }
 
 impl Session {
     pub fn is_connected(&self) -> bool {
-        self.connected.get()
+        *self.state.borrow() == State::Connected
+    }
+
+    pub fn state(&self) -> State {
+        self.state.borrow().clone()
+    }
+
+    fn set_state(&self, state: State) {
+        if self.state.replace(state.clone()) != state {
+            library::sessions_changed();
+        }
+    }
+
+    pub fn profile(&self) -> Profile {
+        self.profile.borrow().clone()
+    }
+
+    pub fn name(&self) -> String {
+        self.profile.borrow().name.clone()
+    }
+
+    pub fn image(&self) -> Option<CFRetained<CGImage>> {
+        self.view.image()
+    }
+
+    pub fn show(&self) {
+        self.window.makeKeyAndOrderFront(None);
+        self.window.makeFirstResponder(Some(&self.view));
+    }
+
+    pub fn close(&self) {
+        self.window.close();
+    }
+
+    fn show_name(&self) {
+        let p = self.profile.borrow();
+        self.window.setTitle(&NSString::from_str(&p.name));
+        let face = ui::image_view(self.window.mtm(), &avatar::of(&p, 16.0), 16.0);
+        self.window.tab().setAccessoryView(Some(&face));
+        library::sessions_changed();
     }
 
     /// Passes on what the user does, if there's a desktop to do it on.
     pub fn input(&self, msg: &ToSession) {
-        if self.connected.get() {
+        if self.is_connected() {
             self.send(msg);
         }
     }
@@ -138,26 +267,27 @@ impl Session {
     fn connect(&self) {
         let attempt = self.attempt.get() + 1;
         self.attempt.set(attempt);
-        self.connected.set(false);
+        self.set_state(State::Connecting);
         self.was_connected.set(false);
         self.cancelled.set(false);
+        self.typed.take();
         self.picture.take();
-        self.status.busy(&format!("Connecting to {}…", self.host));
+        let p = self.profile();
+        self.status.busy(&format!("Connecting to {}…", p.name));
 
         let (width, height, scale) = self.wanted_size();
         self.asked.set((width, height, scale));
-        let args = vec![
-            format!("/v:{}", self.host),
-            format!("/size:{width}x{height}"),
-            format!("/scale-desktop:{scale}"),
-            "+dynamic-resolution".into(),
-            "-clipboard".into(),
-            "/sound".into(),
-            "/gfx".into(),
-            "/network:auto".into(),
-        ];
+        let args = match args::build(&p, (width, height, scale)) {
+            Ok(args) => args,
+            Err(message) => {
+                return self.ended(Some(Ending {
+                    title: "Couldn’t Connect",
+                    message,
+                }));
+            }
+        };
         let id = self.id;
-        let started = Connection::start(args, &connection::log_path(&self.host), move |msg| {
+        let started = Connection::start(args, &connection::log_path(&p.name), move |msg| {
             if let Some(session) = find(id).filter(|s| s.attempt.get() == attempt) {
                 session.on_message(msg);
             }
@@ -189,16 +319,18 @@ impl Session {
             }
             Some(FromSession::Dirty) => self.draw(),
             Some(FromSession::Connected) => {
-                self.connected.set(true);
+                self.set_state(State::Connected);
                 self.was_connected.set(true);
+                self.refused.set(false);
+                self.keep_typed();
                 self.status.hide();
                 self.view.sync_locks();
                 // The window may have changed meanwhile.
                 self.resized();
             }
             Some(FromSession::Reconnecting) => {
-                self.connected.set(false);
-                self.status.busy(&format!("Connecting to {} again…", self.host));
+                self.set_state(State::Connecting);
+                self.status.busy(&format!("Connecting to {} again…", self.name()));
             }
             Some(FromSession::Pointer(pointer)) => self.view.set_pointer(match pointer {
                 Pointer::Arrow => None,
@@ -226,27 +358,27 @@ impl Session {
                 });
                 *self.sheet.borrow_mut() = Some(sheet);
             }
-            Some(FromSession::Auth { username, .. }) => {
-                let username = if username.is_empty() {
-                    self.username.borrow().clone()
-                } else {
-                    username
-                };
-                let sheet = prompts::sign_in(mtm, &self.window, &self.host, &username, move |answer| {
-                    if let Some(session) = find(id) {
-                        session.sheet.take();
-                        session.sign_in(answer);
-                    }
-                });
-                *self.sheet.borrow_mut() = Some(sheet);
+            Some(FromSession::Auth { username, domain }) => self.on_auth(username, domain),
+            Some(FromSession::CantType) => {
+                self.cant_type.set(true);
+                self.tell(
+                    "Couldn’t Type the Desktop Login",
+                    "The computer’s keyboard layout has no keys for some of its characters. Nothing was typed.",
+                );
             }
             Some(FromSession::Ended { error, info }) => {
-                let ending = ending::classify(&error, &info, self.was_connected.get(), &self.host);
+                if ending::is_refusal(&error) {
+                    self.refused.set(true);
+                }
+                let ending = ending::classify(&error, &info, self.was_connected.get(), &self.name());
                 self.ended(ending.filter(|_| !self.cancelled.get()));
             }
             Some(FromSession::BadArgs) => self.ended(Some(Ending {
                 title: "Couldn’t Connect",
-                message: format!("“{}” isn’t a name or address that PlainRDP can use.", self.host),
+                message: format!(
+                    "“{}” isn’t a name or address that PlainRDP can use.",
+                    self.profile.borrow().host
+                ),
             })),
             None => self.ended(Some(Ending {
                 title: "The Session Crashed",
@@ -255,37 +387,223 @@ impl Session {
         }
     }
 
-    fn sign_in(&self, answer: Option<(String, String)>) {
-        self.cancelled.set(answer.is_none());
-        let reply = match answer {
-            Some((name, password)) => {
-                *self.username.borrow_mut() = name.clone();
-                let (domain, username) = match name.split_once('\\') {
-                    Some((domain, name)) => (domain.to_string(), name.to_string()),
-                    None => (String::new(), name),
-                };
-                ToSession::AuthReply {
-                    ok: true,
-                    username,
-                    password,
-                    domain,
-                }
-            }
-            None => ToSession::AuthReply {
-                ok: false,
-                username: String::new(),
-                password: String::new(),
-                domain: String::new(),
-            },
+    fn tell(&self, title: &str, message: &str) {
+        ui::tell(self.window.mtm(), Some(&self.window), title, message);
+    }
+
+    /// The computer wants a user name and password.
+    fn on_auth(&self, username: String, domain: String) {
+        let mut p = self.profile();
+        if !p.password_ref.is_empty() {
+            return self.ask_manager(p.password_ref);
+        }
+        if !username.is_empty() {
+            (p.username, p.domain) = (username, domain);
+        }
+        let saved = if self.refused.get() {
+            None
+        } else {
+            keychain::password(&p)
         };
-        self.send(&reply);
+        match saved {
+            Some(password) => self.reply(&p, password),
+            None => self.ask(&p),
+        }
+    }
+
+    fn reply(&self, account: &Profile, password: String) {
+        self.send(&ToSession::AuthReply {
+            ok: true,
+            username: account.username.clone(),
+            password,
+            domain: account.domain.clone(),
+        });
+    }
+
+    fn cancel_sign_in(&self) {
+        self.cancelled.set(true);
+        self.send(&ToSession::AuthReply {
+            ok: false,
+            username: String::new(),
+            password: String::new(),
+            domain: String::new(),
+        });
+    }
+
+    fn ask(&self, p: &Profile) {
+        let (id, p) = (self.id, p.clone());
+        let user = p.display_user();
+        let refused = self.refused.get();
+        let sheet = prompts::sign_in(
+            self.window.mtm(),
+            &self.window,
+            &self.name(),
+            &user,
+            refused,
+            move |answer| {
+                let Some(session) = find(id) else { return };
+                session.sheet.take();
+                let Some(answer) = answer else {
+                    return session.cancel_sign_in();
+                };
+                let mut account = p.clone();
+                account.set_user(&answer.username);
+                *session.typed.borrow_mut() = Some(Typed {
+                    account: account.clone(),
+                    password: answer.password.clone(),
+                    remember: answer.remember,
+                });
+                session.reply(&account, answer.password);
+            },
+        );
+        *self.sheet.borrow_mut() = Some(sheet);
+    }
+
+    /// It worked: keep the password if the user wants that, and the user name of
+    /// a saved connection.
+    fn keep_typed(&self) {
+        let Some(typed) = self.typed.take() else { return };
+        if typed.remember
+            && let Err(e) = keychain::set_password(&typed.account, &typed.password)
+        {
+            self.tell("The Password Wasn’t Saved", &format!("The keychain said: {e}"));
+        }
+        let mut p = self.profile();
+        if p.same_account(&typed.account) {
+            return;
+        }
+        (p.username, p.domain) = (typed.account.username, typed.account.domain);
+        if p.path.is_some()
+            && let Err(e) = profile::save(&mut p)
+        {
+            eprintln!("plainrdp: couldn't save the user name: {e}");
+        }
+        *self.profile.borrow_mut() = p;
+        library::connections_changed();
+    }
+
+    /// Gets the sign-in from a password manager, which may wait for the user to
+    /// unlock it.
+    fn ask_manager(&self, reference: String) {
+        let manager = Manager::of(&reference).map_or("the password manager", Manager::name);
+        self.status.busy(&format!("Asking {manager} for the password…"));
+        let (id, attempt) = (self.id, self.attempt.get());
+        std::thread::spawn(move || {
+            let found = managers::read_login(&reference);
+            on_main(move || {
+                let session = find(id).filter(|s| s.attempt.get() == attempt && s.state() == State::Connecting);
+                let Some(session) = session else { return };
+                match found {
+                    Ok((user, password)) => {
+                        let mut p = session.profile();
+                        if let Some(user) = user {
+                            let domain = std::mem::take(&mut p.domain);
+                            p.set_user(&user);
+                            if p.domain.is_empty() {
+                                p.domain = domain;
+                            }
+                        }
+                        session.status.busy(&format!("Connecting to {}…", p.name));
+                        session.reply(&p, password);
+                    }
+                    Err(e) if managers::needs_proton_sign_in(&e) => {
+                        proton::sign_in(&session.window, move |ok| {
+                            let session = find(id).filter(|s| s.attempt.get() == attempt);
+                            match session {
+                                Some(session) if ok => session.ask_manager(reference.clone()),
+                                Some(session) => session.cancel_sign_in(),
+                                None => {}
+                            }
+                        });
+                    }
+                    Err(message) => {
+                        session.cancel_sign_in();
+                        session.ended(Some(Ending {
+                            title: "Couldn’t Get the Password",
+                            message,
+                        }));
+                    }
+                }
+            });
+        });
+    }
+
+    // -- Desktop login ---------------------------------------------------------
+
+    pub fn has_desktop_login(&self) -> bool {
+        self.profile.borrow().desktop_login != DesktopLogin::None
+    }
+
+    /// Types the connection's desktop login into a login screen in the session.
+    pub fn type_desktop_login(&self) {
+        if !self.is_connected() {
+            return;
+        }
+        let (id, attempt, p) = (self.id, self.attempt.get(), self.profile());
+        std::thread::spawn(move || {
+            let found = keychain::desktop_login(&p);
+            on_main(move || {
+                let Some(session) = find(id).filter(|s| s.attempt.get() == attempt && s.is_connected()) else {
+                    return;
+                };
+                match found {
+                    Ok(login) => session.type_when_released(login, 0),
+                    Err(e) if managers::needs_proton_sign_in(&e) => {
+                        proton::sign_in(&session.window, move |ok| {
+                            if let Some(session) = find(id).filter(|_| ok) {
+                                session.type_desktop_login();
+                            }
+                        });
+                    }
+                    Err(e) => session.tell("Couldn’t Type the Desktop Login", &e),
+                }
+            });
+        });
+    }
+
+    /// Waits up to 3 seconds for the shortcut's keys to be let go, which would
+    /// change what's typed.
+    fn type_when_released(&self, (user, password): (Option<String>, String), waited: u32) {
+        let (id, attempt) = (self.id, self.attempt.get());
+        let modifiers = NSEventModifierFlags::Shift
+            | NSEventModifierFlags::Control
+            | NSEventModifierFlags::Option
+            | NSEventModifierFlags::Command;
+        if NSEvent::modifierFlags_class().intersects(modifiers) && waited < 60 {
+            later(Duration::from_millis(50), move || {
+                if let Some(session) = find(id).filter(|s| s.attempt.get() == attempt) {
+                    session.type_when_released((user, password), waited + 1);
+                }
+            });
+            return;
+        }
+        self.view.release_all();
+        self.cant_type.set(false);
+        let typing = |text: String, also: String| ToSession::Type {
+            text,
+            enter: true,
+            also,
+        };
+        let Some(user) = user else {
+            return self.input(&typing(password, String::new()));
+        };
+        self.input(&typing(user, password.clone()));
+        later(LOGIN_PAUSE, move || {
+            let session = find(id).filter(|s| s.attempt.get() == attempt && !s.cant_type.get());
+            if let Some(session) = session {
+                session.input(&typing(password, String::new()));
+            }
+        });
     }
 
     /// The session is over. With nothing to say, its window goes too.
     fn ended(&self, ending: Option<Ending>) {
         self.view.release_all();
-        self.connected.set(false);
-        self.connection.take();
+        if self.connection.take().is_none() && matches!(self.state(), State::Ended(_)) {
+            return;
+        }
+        let title = ending.as_ref().map_or("Disconnected", |e| e.title);
+        self.set_state(State::Ended(title.to_string()));
         self.view.set_pointer(None);
         let sheet = self.sheet.take();
         if let Some(sheet) = sheet {
@@ -300,11 +618,18 @@ impl Session {
     // -- Picture and size ------------------------------------------------------
 
     fn draw(&self) {
-        let wait = self.drawn.get().and_then(|at| FRAME_TIME.checked_sub(at.elapsed()));
+        if self.drawing.get() {
+            return;
+        }
+        let seen = self.window.occlusionState().contains(NSWindowOcclusionState::Visible);
+        let time = if seen { FRAME_TIME } else { HIDDEN_FRAME_TIME };
+        let wait = self.drawn.get().and_then(|at| time.checked_sub(at.elapsed()));
         if let Some(wait) = wait {
-            let (id, attempt) = (self.id, self.attempt.get());
+            self.drawing.set(true);
+            let id = self.id;
             later(wait, move || {
-                if let Some(session) = find(id).filter(|s| s.attempt.get() == attempt) {
+                if let Some(session) = find(id) {
+                    session.drawing.set(false);
                     session.draw();
                 }
             });
@@ -334,9 +659,12 @@ impl Session {
         self.resizes.set(count);
         let id = self.id;
         later(RESIZE_DELAY, move || {
-            let Some(session) = find(id).filter(|s| s.resizes.get() == count && s.connected.get()) else {
+            let Some(session) = find(id).filter(|s| s.resizes.get() == count && s.is_connected()) else {
                 return;
             };
+            if !args::follows_window(&session.profile.borrow()) {
+                return;
+            }
             let wanted = session.wanted_size();
             if session.asked.replace(wanted) != wanted {
                 let (width, height, scale) = wanted;
@@ -344,12 +672,6 @@ impl Session {
             }
         });
     }
-}
-
-/// Runs something on the main thread after a while.
-fn later(wait: Duration, run: impl FnOnce() + Send + 'static) {
-    let when = DispatchTime::try_from(wait).unwrap_or(DispatchTime::NOW);
-    let _ = DispatchQueue::main().after(when, run);
 }
 
 /// What's shown in the middle of the window while there's no desktop.
@@ -438,9 +760,10 @@ define_class!(
             let session = OPEN.with_borrow_mut(|open| open.remove(self.ivars()));
             if let Some(session) = session {
                 session.connection.take();
+                library::sessions_changed();
                 // AppKit is still using the window and this delegate.
-                let kept = MainThreadOnlyBox(session);
-                DispatchQueue::main().exec_async(move || drop(kept));
+                let kept = MainOnly::new(session);
+                on_main(move || drop(kept.take()));
             }
         }
 
@@ -479,9 +802,7 @@ define_class!(
         #[unsafe(method(showLog:))]
         fn show_log(&self, _: Option<&AnyObject>) {
             if let Some(session) = find(*self.ivars()) {
-                let path = connection::log_path(&session.host);
-                let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-                NSWorkspace::sharedWorkspace().openURL(&url);
+                show_log(&session.name());
             }
         }
     }
@@ -493,9 +814,3 @@ impl Delegate {
         unsafe { msg_send![super(this), init] }
     }
 }
-
-/// Something made on the main thread that comes back to it.
-struct MainThreadOnlyBox(#[allow(dead_code)] Rc<Session>);
-
-// SAFETY: it's only made and dropped on the main thread.
-unsafe impl Send for MainThreadOnlyBox {}

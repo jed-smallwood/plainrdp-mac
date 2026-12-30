@@ -70,18 +70,9 @@ jobs:
           packaging/bundle.sh
           build/PlainRDP.app/Contents/MacOS/plainrdp --version
           ditto -c -k --keepParent build/PlainRDP.app PlainRDP.zip
-      # To see that it opens, and what it looks like.
-      - name: Open the app
-        run: |
-          mkdir shots
-          open -n build/PlainRDP.app; sleep 5
-          screencapture -x shots/connect.png || true
-          pgrep -x plainrdp
-          pkill -x plainrdp
-          open -n build/PlainRDP.app --args 127.0.0.1:1; sleep 5
-          screencapture -x shots/no-answer.png || true
-          pgrep -x plainrdp
-          pkill -x plainrdp
+      # Connects to a pretend computer, and keeps pictures of what it looks like.
+      - name: Use the app
+        run: tests/app.sh shots
       - name: Keep the app
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7

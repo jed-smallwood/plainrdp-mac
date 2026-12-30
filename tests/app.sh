@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Opens build/PlainRDP.app on this Mac's screen, connects to a pretend computer
+# with a saved connection, and takes pictures. Meant for GitHub's Macs: it adds a
+# password to the keychain, and takes it away again.
+#
+#   tests/app.sh FOLDER-FOR-PICTURES
+set -euo pipefail
+cd "$(dirname "$0")/.."
+shots=$1
+mkdir -p "$shots"
+dir=$(mktemp -d)
+export PLAINRDP_DATA_DIR="$dir/data"
+connections="$PLAINRDP_DATA_DIR/connections"
+mkdir -p "$connections"
+port=13391
+
+clean_up() {
+    pkill -x plainrdp || true
+    [ -z "${server:-}" ] || kill "$server" || true
+    security delete-generic-password -s PlainRDP -a "me@127.0.0.1:$port" >/dev/null 2>&1 || true
+    cp "$HOME/Library/Logs/PlainRDP/"*.log "$dir/server.log" "$shots/" 2>/dev/null || true
+}
+trap clean_up EXIT
+
+/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
+    -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
+native/.build/test-server $port "$dir/cert.pem" "$dir/key.pem" >"$dir/server.log" 2>&1 &
+server=$!
+
+# connection NAME COMPUTER ID COLOR
+connection() {
+    printf 'full address:s:%s\r\nusername:s:me\r\nx-plainrdp certificates:s:ignore\r\nx-plainrdp id:s:%s\r\nx-plainrdp color:s:%s\r\n' \
+        "$2" "$3" "$4" >"$connections/$1.rdp"
+}
+connection "Test Computer" 127.0.0.1:$port test-1 teal
+connection "Build Server" 127.0.0.1:1 test-2 orange
+connection "Office" office.example.com test-3 purple
+security add-generic-password -s PlainRDP -a "me@127.0.0.1:$port" -w secret -A
+
+shot() { screencapture -x "$shots/$1.png" || true; }
+wait_for() {
+    for _ in $(seq 40); do
+        grep -q "$1" "$dir/server.log" && return
+        sleep 0.5
+    done
+    echo "FAILED: the computer never said: $1" >&2
+    cat "$dir/server.log" >&2
+    shot failed
+    exit 1
+}
+# menu MENU ITEM; not every Mac lets a script do this.
+menu() {
+    osascript -e "tell application \"System Events\" to tell process \"plainrdp\" to click menu item \"$2\" of menu \"$1\" of menu bar 1" \
+        >/dev/null || echo "couldn't choose $1 > $2"
+    sleep 2
+}
+press() { osascript -e "tell application \"System Events\" to $1" >/dev/null || echo "couldn't: $1"; sleep 1; }
+
+open -n build/PlainRDP.app --env PLAINRDP_DATA_DIR="$PLAINRDP_DATA_DIR"
+sleep 4
+shot library
+pgrep -x plainrdp >/dev/null
+pkill -x plainrdp
+sleep 1
+
+open -n build/PlainRDP.app --env PLAINRDP_DATA_DIR="$PLAINRDP_DATA_DIR" --args "Test Computer"
+# With the password from the keychain.
+wait_for 'connected .* user "me" .* password right'
+sleep 2
+shot session
+menu Window Overview
+shot overview
+press 'keystroke "l" using command down'
+press 'keystroke "127.0.0.1:1"'
+press 'key code 36'
+sleep 2
+shot tabs
+menu Window Overview
+shot overview-two
+menu File "New Connection…"
+shot editor
+pgrep -x plainrdp >/dev/null
+echo "the app works"

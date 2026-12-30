@@ -180,15 +180,17 @@ fn shows_and_controls_a_desktop() {
     ));
     let _limit = no_longer_than(Duration::from_secs(40), child.id());
 
-    let cert = message(&mut stdout, "Cert");
-    assert_eq!(cert["common_name"], "localhost");
-    writeln!(stdin, r#"{{"t":"CertReply","accept":2}}"#).unwrap();
+    // This computer signs in after connecting, so FreeRDP asks early. It sends
+    // nothing before the certificate is accepted.
     message(&mut stdout, "Auth");
     writeln!(
         stdin,
         r#"{{"t":"AuthReply","ok":true,"username":"me","password":"secret","domain":"HOME"}}"#
     )
     .unwrap();
+    let cert = message(&mut stdout, "Cert");
+    assert_eq!(cert["common_name"], "localhost");
+    writeln!(stdin, r#"{{"t":"CertReply","accept":2}}"#).unwrap();
     assert_eq!(
         computer.expect("connected"),
         r#"connected 800x600 scale 200 user "me" domain "HOME" password right"#
