@@ -225,7 +225,7 @@ fn shows_and_controls_a_desktop() {
     }
     assert!(near(pixel(0, 0), [255, 196, 0]), "{:?}", pixel(0, 0));
     assert!(near(pixel(400, 60), [59, 101, 200]), "sky: {:?}", pixel(400, 60));
-    assert!(pixel(400, 570)[1] > pixel(400, 570)[2], "hills: {:?}", pixel(400, 570));
+    assert!(near(pixel(400, 570), [40, 76, 80]), "hills: {:?}", pixel(400, 570));
 
     // Ctrl+A, and a click.
     for key in [

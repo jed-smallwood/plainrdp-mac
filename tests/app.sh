@@ -13,9 +13,11 @@ export PLAINRDP_DATA_DIR="$dir/data"
 connections="$PLAINRDP_DATA_DIR/connections"
 mkdir -p "$connections"
 port=13391
+# Only this copy of the app is ended, not one that's in use.
+app="$PWD/build/PlainRDP.app/"
 
 clean_up() {
-    pkill -x plainrdp || true
+    pkill -f "$app" || true
     [ -z "${server:-}" ] || kill "$server" || true
     security delete-generic-password -s PlainRDP -a "me@127.0.0.1:$port" >/dev/null 2>&1 || true
     cp "$HOME/Library/Logs/PlainRDP/"*.log "$dir/server.log" "$shots/" 2>/dev/null || true
@@ -59,8 +61,8 @@ press() { osascript -e "tell application \"System Events\" to $1" >/dev/null || 
 open -n build/PlainRDP.app --env PLAINRDP_DATA_DIR="$PLAINRDP_DATA_DIR"
 sleep 4
 shot library
-pgrep -x plainrdp >/dev/null
-pkill -x plainrdp
+pgrep -f "$app" >/dev/null
+pkill -f "$app"
 sleep 1
 
 open -n build/PlainRDP.app --env PLAINRDP_DATA_DIR="$PLAINRDP_DATA_DIR" --args "Test Computer"
@@ -79,5 +81,5 @@ menu Window Overview
 shot overview-two
 menu File "New Connection…"
 shot editor
-pgrep -x plainrdp >/dev/null
+pgrep -f "$app" >/dev/null
 echo "the app works"
