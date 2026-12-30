@@ -51,4 +51,9 @@ fn main() {
     for name in FRAMEWORKS {
         println!("cargo:rustc-link-lib=framework={name}");
     }
+    // WinPR asks clang's own library what an Intel processor can do, and Rust
+    // leaves that library out.
+    let clang = std::process::Command::new("xcrun").args(["clang", "--print-resource-dir"]).output();
+    let clang = String::from_utf8(clang.expect("Apple's Command Line Tools are installed").stdout).unwrap();
+    println!("cargo:rustc-link-arg={}/lib/darwin/libclang_rt.osx.a", clang.trim());
 }
