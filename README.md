@@ -33,6 +33,8 @@ plain, native app around it. There are apps for
 - **Tabs, and an Overview.** Sessions open in the Mac's own tabs, and the Overview
   shows them all live.
 - **Passwords where they belong.** In your keychain, 1Password or Proton Pass.
+- **Your files there, if you want.** A connection can show your home folder as a
+  drive.
 - **One crash doesn't take the rest.** Each session runs in its own process.
 - **Comes back by itself.** If the connection drops, PlainRDP tries again.
 - **Sound and smooth video.** You hear the computer on the Mac, and the Mac's own
@@ -83,7 +85,7 @@ through it before you share it.
 ## What's next
 
 1. Copying files
-2. Sharing folders, printers, the microphone and SSH keys, as in the Linux app
+2. Sharing printers, the microphone and SSH keys, as in the Linux app
 3. Using all displays at once
 4. A notarized release
 

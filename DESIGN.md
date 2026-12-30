@@ -192,8 +192,8 @@ To release: set the version in `Cargo.toml`, merge, and push a tag such as
 Milestones 1 and 2 decide whether the rest is worth building. Milestone 1 has no
 saved anything: nothing to migrate if it's thrown away.
 
-Later, if wanted: copying files, sharing folders, printers, the microphone and SSH
-keys, all displays at once.
+Later, if wanted: copying files, sharing printers, the microphone and SSH keys, all
+displays at once.
 
 ## Signing
 
