@@ -1,0 +1,52 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Apple Silicon, os: macos-15 }
+          - { name: Intel, os: macos-15-intel }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Look for built libraries
+        id: deps
+        uses: actions/cache/restore@v6
+        with:
+          path: native/deps
+          key: deps-${{ matrix.os }}-${{ hashFiles('native/build-deps.sh', 'native/freerdp.patch') }}
+      - name: Build FreeRDP and OpenSSL
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: native/build-deps.sh
+      # Now, not at the end: a failing test shouldn't cost another build.
+      - name: Keep the libraries
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: native/deps
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ matrix.os }}
+          path: native/.build/*/*.log
+      - name: Test the session layer
+        run: native/test.sh
