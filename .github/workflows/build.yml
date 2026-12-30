@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  native:
+  build:
     strategy:
       fail-fast: false
       matrix:
@@ -50,3 +50,43 @@ jobs:
           path: native/.build/*/*.log
       - name: Test the session layer
         run: native/test.sh
+      - name: Look for built crates
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'build.rs', 'native/**') }}
+          restore-keys: cargo-${{ matrix.os }}-
+      - name: Check
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Make the app
+        run: |
+          packaging/bundle.sh
+          build/PlainRDP.app/Contents/MacOS/plainrdp --version
+          ditto -c -k --keepParent build/PlainRDP.app PlainRDP.zip
+      # To see that it opens, and what it looks like.
+      - name: Open the app
+        run: |
+          mkdir shots
+          open -n build/PlainRDP.app; sleep 5
+          screencapture -x shots/connect.png || true
+          pgrep -x plainrdp
+          pkill -x plainrdp
+          open -n build/PlainRDP.app --args 127.0.0.1:1; sleep 5
+          screencapture -x shots/no-answer.png || true
+          pgrep -x plainrdp
+          pkill -x plainrdp
+      - name: Keep the app
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: PlainRDP-${{ matrix.os }}
+          path: |
+            PlainRDP.zip
+            shots
+          if-no-files-found: ignore
