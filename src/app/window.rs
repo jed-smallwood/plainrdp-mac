@@ -23,14 +23,16 @@ use objc2_foundation::{NSArray, NSNotification, NSObject, NSSize, NSString, NSUR
 
 use super::clipboard::Clipboard;
 use super::connection::{self, Connection};
+use super::notice::Notice;
 use super::view::DesktopView;
-use super::{MainOnly, avatar, keychain, later, library, new_window, on_main, prompts, proton, ui};
+use super::{MainOnly, avatar, keychain, keys, later, library, new_window, on_main, prompts, proton, ui};
 use crate::args;
 use crate::ending::{self, Ending};
 use crate::frame::Reader;
 use crate::ipc::{FromSession, Pointer, ToSession};
 use crate::managers::{self, Manager};
 use crate::profile::{self, DesktopLogin, Profile, ScreenMode};
+use crate::sshkeys::Link;
 
 /// How long the window has to keep its size before the desktop follows.
 const RESIZE_DELAY: Duration = Duration::from_millis(300);
@@ -123,6 +125,9 @@ pub struct Session {
     typed: RefCell<Option<Typed>>,
     cant_type: Cell<bool>,
     pub clipboard: Clipboard,
+    pub notices: Notice,
+    /// SSH keys being shared with the computer.
+    keys: RefCell<Option<Link>>,
     picture: RefCell<Option<Reader>>,
     drawn: Cell<Option<Instant>>,
     drawing: Cell<bool>,
@@ -184,6 +189,8 @@ pub fn open(mtm: MainThreadMarker, p: &Profile) {
         typed: RefCell::default(),
         cant_type: Cell::new(false),
         clipboard: Clipboard::default(),
+        notices: Notice::default(),
+        keys: RefCell::default(),
         picture: RefCell::default(),
         drawn: Cell::new(None),
         drawing: Cell::new(false),
@@ -218,6 +225,33 @@ impl Session {
     /// Whether what the user does goes to this session.
     pub fn is_in_front(&self) -> bool {
         self.window.isKeyWindow()
+    }
+
+    pub fn window(&self) -> &NSWindow {
+        &self.window
+    }
+
+    /// A question on the window, which goes with the session.
+    pub fn set_sheet(&self, sheet: Option<Retained<NSWindow>>) {
+        *self.sheet.borrow_mut() = sheet;
+    }
+
+    /// Says something over the desktop for a while.
+    pub fn notice(&self, text: &str, details: Option<String>) {
+        self.notices.show(self.id, &self.window, text, details);
+    }
+
+    pub fn shares_keys(&self) -> bool {
+        self.keys.borrow().is_some()
+    }
+
+    pub fn share_keys(&self) {
+        let link = keys::share(self);
+        *self.keys.borrow_mut() = link;
+    }
+
+    pub fn stop_sharing_keys(&self) {
+        self.keys.take();
     }
 
     pub fn shares_clipboard(&self) -> bool {
@@ -338,6 +372,10 @@ impl Session {
                 self.status.hide();
                 self.view.sync_locks();
                 self.clipboard.connected(self);
+                // It goes on when the desktop connects again.
+                if !self.shares_keys() {
+                    self.share_keys();
+                }
                 // The window may have changed meanwhile.
                 self.resized();
             }
@@ -630,6 +668,8 @@ impl Session {
             return;
         }
         self.clipboard.ended();
+        self.stop_sharing_keys();
+        self.notices.hide();
         let title = ending.as_ref().map_or("Disconnected", |e| e.title);
         self.set_state(State::Ended(title.to_string()));
         self.view.set_pointer(None);

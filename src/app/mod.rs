@@ -5,7 +5,9 @@ mod clipboard;
 mod connection;
 mod editor;
 mod keychain;
+mod keys;
 mod library;
+mod notice;
 mod overview;
 mod prompts;
 mod proton;
@@ -130,6 +132,14 @@ define_class!(
             let library = library::get(self.mtm());
             library.show();
             library.import_files(&paths);
+        }
+
+        /// Closes what sharing SSH keys left open, on both computers.
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _: &NSNotification) {
+            for session in window::all() {
+                session.stop_sharing_keys();
+            }
         }
 
         /// Ending sessions takes more than a slip of the finger.

@@ -70,6 +70,71 @@ pub fn certificate(
     }
 }
 
+/// Asks something that Return shouldn't agree to.
+pub fn confirm(
+    window: &NSWindow,
+    title: &str,
+    text: &str,
+    yes: &str,
+    no: &str,
+    done: impl Fn(bool) + 'static,
+) -> Retained<NSWindow> {
+    let alert = NSAlert::new(window.mtm());
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+    let no = alert.addButtonWithTitle(&NSString::from_str(no));
+    no.setKeyEquivalent(ns_string!("\r"));
+    alert.addButtonWithTitle(&NSString::from_str(yes));
+    show(&alert, window, move |answer| done(answer == NSAlertSecondButtonReturn))
+}
+
+/// Asks for a password or the like. `done` gets it, and whether to remember it, or
+/// None if cancelled.
+pub fn secret(
+    window: &NSWindow,
+    title: &str,
+    text: &str,
+    can_remember: bool,
+    done: impl Fn(Option<(String, bool)>) + 'static,
+) -> Retained<NSWindow> {
+    let mtm = window.mtm();
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+    alert.addButtonWithTitle(ns_string!("Sign In"));
+    alert.addButtonWithTitle(ns_string!("Cancel"));
+    let field = NSSecureTextField::new(mtm);
+    field.setPlaceholderString(Some(if can_remember {
+        ns_string!("Password")
+    } else {
+        ns_string!("Answer")
+    }));
+    let below = if can_remember { 26.0 } else { 0.0 };
+    field.setFrame(rect(0.0, below, 260.0, 24.0));
+    let remember = unsafe {
+        NSButton::checkboxWithTitle_target_action(ns_string!("Remember password in my keychain"), None, None, mtm)
+    };
+    remember.setFrame(rect(0.0, 0.0, 260.0, 18.0));
+    let fields = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, 260.0, below + 24.0));
+    if can_remember {
+        fields.addSubview(&remember);
+    }
+    fields.addSubview(&field);
+    alert.setAccessoryView(Some(&fields));
+    alert.layout();
+    alert.window().setInitialFirstResponder(Some(&field));
+    show(&alert, window, move |answer| {
+        let ok = answer == NSAlertFirstButtonReturn;
+        done(ok.then(|| {
+            (
+                field.stringValue().to_string(),
+                remember.state() == NSControlStateValueOn,
+            )
+        }));
+        field.setStringValue(ns_string!(""));
+    })
+}
+
 pub struct SignIn {
     pub username: String,
     pub password: String,

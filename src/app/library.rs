@@ -411,6 +411,7 @@ impl Library {
                 let left = profile::load_all();
                 keychain::forget_unless_used(&p, &left);
                 let _ = keychain::set_desktop_password(&p.id, "");
+                let _ = keychain::set_ssh_password(&p.id, "", "");
                 if !p.avatar.is_empty() {
                     profile::remove_avatar_if_unused(&p.avatar, &left);
                 }
