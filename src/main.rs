@@ -6,6 +6,7 @@
 #[cfg(target_os = "macos")]
 mod app;
 mod args;
+mod dib;
 mod ending;
 mod frame;
 mod ipc;
@@ -13,6 +14,8 @@ mod keys;
 mod managers;
 #[cfg(target_os = "macos")]
 mod native;
+#[cfg(target_os = "macos")]
+mod picture;
 mod profile;
 #[cfg(target_os = "macos")]
 mod session;

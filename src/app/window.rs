@@ -21,6 +21,7 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSNotification, NSObject, NSSize, NSString, NSURL, ns_string};
 
+use super::clipboard::Clipboard;
 use super::connection::{self, Connection};
 use super::view::DesktopView;
 use super::{MainOnly, avatar, keychain, later, library, new_window, on_main, prompts, proton, ui};
@@ -121,6 +122,7 @@ pub struct Session {
     refused: Cell<bool>,
     typed: RefCell<Option<Typed>>,
     cant_type: Cell<bool>,
+    pub clipboard: Clipboard,
     picture: RefCell<Option<Reader>>,
     drawn: Cell<Option<Instant>>,
     drawing: Cell<bool>,
@@ -181,6 +183,7 @@ pub fn open(mtm: MainThreadMarker, p: &Profile) {
         refused: Cell::new(false),
         typed: RefCell::default(),
         cant_type: Cell::new(false),
+        clipboard: Clipboard::default(),
         picture: RefCell::default(),
         drawn: Cell::new(None),
         drawing: Cell::new(false),
@@ -210,6 +213,15 @@ pub fn open(mtm: MainThreadMarker, p: &Profile) {
 impl Session {
     pub fn is_connected(&self) -> bool {
         *self.state.borrow() == State::Connected
+    }
+
+    /// Whether what the user does goes to this session.
+    pub fn is_in_front(&self) -> bool {
+        self.window.isKeyWindow()
+    }
+
+    pub fn shares_clipboard(&self) -> bool {
+        self.profile.borrow().clipboard
     }
 
     pub fn state(&self) -> State {
@@ -325,6 +337,7 @@ impl Session {
                 self.keep_typed();
                 self.status.hide();
                 self.view.sync_locks();
+                self.clipboard.connected(self);
                 // The window may have changed meanwhile.
                 self.resized();
             }
@@ -359,6 +372,12 @@ impl Session {
                 *self.sheet.borrow_mut() = Some(sheet);
             }
             Some(FromSession::Auth { username, domain }) => self.on_auth(username, domain),
+            Some(FromSession::Copied { clip, data }) => self.clipboard.copied(self, clip, data),
+            Some(FromSession::WantPaste { id: paste, clip }) => {
+                if let Some(session) = find(id) {
+                    self.clipboard.wanted(&session, paste, clip);
+                }
+            }
             Some(FromSession::CantType) => {
                 self.cant_type.set(true);
                 self.tell(
@@ -778,6 +797,7 @@ define_class!(
         fn did_become_key(&self, _: &NSNotification) {
             if let Some(session) = find(*self.ivars()) {
                 session.view.sync_locks();
+                session.clipboard.arrived(&session);
             }
         }
 
@@ -785,6 +805,7 @@ define_class!(
         fn did_resign_key(&self, _: &NSNotification) {
             if let Some(session) = find(*self.ivars()) {
                 session.view.release_all();
+                session.clipboard.left();
             }
         }
 

@@ -1,6 +1,7 @@
 //! The app itself: its menus, and what they do.
 
 mod avatar;
+mod clipboard;
 mod connection;
 mod editor;
 mod keychain;
