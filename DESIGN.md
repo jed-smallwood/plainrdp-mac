@@ -55,6 +55,7 @@ shortcuts, trackpad, full screen and Keychain.
 | How a session ended, in words | `src/ending.rs` | Android's |
 | Saved connections, as `.rdp` files; FreeRDP's arguments | `src/profile.rs`, `args.rs` | Linux's |
 | 1Password and Proton Pass | `src/managers.rs` | Linux's |
+| Sharing SSH keys; its window side | `src/sshkeys/`, `src/app/keys.rs` | Linux's |
 | Pictures from Windows' clipboard | `src/dib.rs`, `picture.rs` | Android's |
 | Menus, and starting up | `src/app/mod.rs` | New |
 | The main window and the Overview | `src/app/library.rs`, `overview.rs` | New, after Linux's |
@@ -162,6 +163,20 @@ from the session's process, but only when the app says so, as the app decides wh
 copy counts. The computer's files are empty stand-ins until something such as the
 Finder reads them. They're gone when the session ends.
 
+### SSH keys
+
+As on Linux: `ssh` runs beside a session and forwards an agent of PlainRDP's own,
+which only lists keys and signs, and reports each use. Threads wait where Linux has
+async code. On the Mac:
+
+- The sockets are in the user's temporary folder, which others can't open. macOS
+  takes paths of up to 103 bytes, so their names are short.
+- Nothing like Linux's `PR_SET_PDEATHSIG` ends Proton Pass's agent if PlainRDP
+  crashes. A small shell script around it does, when its input closes.
+- An SSH password is kept with its account, and isn't sent to another.
+
+`tools/test-ssh-keys.sh` tests it against a real SSH server, also on Linux.
+
 ## Building
 
 ```sh
@@ -194,7 +209,7 @@ To release: set the version in `Cargo.toml`, merge, and push a tag such as
 Milestones 1 and 2 decide whether the rest is worth building. Milestone 1 has no
 saved anything: nothing to migrate if it's thrown away.
 
-Later, if wanted: sharing SSH keys, and all displays at once. A Mac window can't span
+Later, if wanted: all displays at once. A Mac window can't span
 displays, so that takes one window for each.
 
 ## Signing
