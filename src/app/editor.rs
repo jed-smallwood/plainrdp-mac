@@ -104,6 +104,8 @@ pub struct Editor {
     audio: Retained<NSPopUpButton>,
     clipboard: Retained<NSButton>,
     home: Retained<NSButton>,
+    microphone: Retained<NSButton>,
+    printers: Retained<NSButton>,
     network: Retained<NSPopUpButton>,
     gateway: Retained<NSTextField>,
     certificates: Retained<NSPopUpButton>,
@@ -260,6 +262,8 @@ pub fn open(
         ),
         clipboard: checkbox(mtm, "Copy and paste between computers", p.clipboard),
         home: checkbox(mtm, "Show my home folder as a drive there", p.share_home),
+        microphone: checkbox(mtm, "Let the computer use my microphone", p.microphone),
+        printers: checkbox(mtm, "Printers", p.printers),
         network: ui::popup(
             mtm,
             &["Detect Automatically", "Local Network", "Broadband", "Slow Connection"],
@@ -378,7 +382,9 @@ impl Editor {
             mtm,
             &[
                 ("Sound:", &self.audio),
+                ("", &self.microphone),
                 ("Share:", &self.clipboard),
+                ("", &self.printers),
                 ("", &self.home),
                 ("", &drive_note),
             ],
@@ -671,6 +677,8 @@ impl Editor {
         p.audio = [Audio::Local, Audio::Remote, Audio::Off][index(&self.audio).min(2)];
         p.clipboard = is_on(&self.clipboard);
         p.share_home = is_on(&self.home);
+        p.microphone = is_on(&self.microphone);
+        p.printers = is_on(&self.printers);
         p.network = [Network::Auto, Network::Lan, Network::Broadband, Network::Modem][index(&self.network).min(3)];
         p.gateway = value(&self.gateway);
         p.certificates =

@@ -7,6 +7,7 @@ use std::path::Path;
 
 const FRAMEWORKS: &[&str] = &[
     "AppKit",
+    "ApplicationServices",
     "AudioToolbox",
     "AVFoundation",
     "Carbon",
@@ -48,6 +49,7 @@ fn main() {
         println!("cargo:rustc-link-lib=static={lib}");
     }
     println!("cargo:rustc-link-lib=z");
+    println!("cargo:rustc-link-lib=cups");
     for name in FRAMEWORKS {
         println!("cargo:rustc-link-lib=framework={name}");
     }

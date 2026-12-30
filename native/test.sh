@@ -8,14 +8,14 @@ test=.build/test
 mkdir -p .build
 
 frameworks=()
-for f in AppKit AudioToolbox AVFoundation Carbon CoreAudio CoreFoundation CoreMedia \
+for f in AppKit ApplicationServices AudioToolbox AVFoundation Carbon CoreAudio CoreFoundation CoreMedia \
     CoreVideo Foundation IOKit UniformTypeIdentifiers VideoToolbox; do
     frameworks+=(-framework "$f")
 done
 common=(-std=gnu11 -O1 -Wall -Wextra -Werror -Wno-deprecated-declarations
     -isystem deps/include/freerdp3 -isystem deps/include/winpr3)
 core=(deps/lib/libfreerdp3.a deps/lib/libwinpr3.a deps/lib/libssl.a deps/lib/libcrypto.a
-    "${frameworks[@]}" -lz)
+    "${frameworks[@]}" -lz -lcups)
 xcrun clang "${common[@]}" test.c session.c deps/lib/libfreerdp-client3.a "${core[@]}" -o $test
 xcrun clang "${common[@]}" test-server.c deps/lib/libfreerdp-server3.a "${core[@]}" -o .build/test-server
 
