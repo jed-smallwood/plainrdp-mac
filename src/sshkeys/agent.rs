@@ -203,7 +203,11 @@ mod tests {
                 .unwrap()
         };
         // By itself, and with its exit code.
-        assert_eq!(run("exit 3").wait().unwrap().code(), Some(3));
+        let mut child = run("exit 3");
+        // Waiting would close it.
+        let open = child.stdin.take();
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+        drop(open);
         // When its standard input closes.
         let mut child = run("echo $$; exec sleep 60");
         let mut pid = String::new();
