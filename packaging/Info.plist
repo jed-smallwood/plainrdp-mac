@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.jed-smallwood.plainrdp</string>
+	<key>CFBundleName</key>
+	<string>PlainRDP</string>
+	<key>CFBundleExecutable</key>
+	<string>plainrdp</string>
+	<key>CFBundleIconFile</key>
+	<string>PlainRDP</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleShortVersionString</key>
+	<string>VERSION</string>
+	<key>CFBundleVersion</key>
+	<string>VERSION</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>PlainRDP connects to computers on your network.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 Jed Smallwood. Contains FreeRDP and OpenSSL, under the Apache License 2.0.</string>
+</dict>
+</plist>

@@ -97,4 +97,8 @@ echo "== FreeRDP $FREERDP for $arch"
     tail -40 "$dir/freerdp.log" >&2
     fail "FreeRDP didn't build; see $dir/freerdp.log"
 }
+# The app has to carry these.
+mkdir -p "$out/licenses"
+cp "$dir/freerdp-$FREERDP/LICENSE" "$out/licenses/FreeRDP.txt"
+cp "$dir/openssl-$OPENSSL/LICENSE.txt" "$out/licenses/OpenSSL.txt"
 echo "== done: $out"
