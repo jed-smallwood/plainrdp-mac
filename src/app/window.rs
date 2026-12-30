@@ -56,6 +56,9 @@ pub struct Session {
     attempt: Cell<u32>,
     connected: Cell<bool>,
     was_connected: Cell<bool>,
+    /// The user refused the certificate or cancelled signing in, and knows why it
+    /// ended.
+    cancelled: Cell<bool>,
     picture: RefCell<Option<Reader>>,
     drawn: Cell<Option<Instant>>,
     /// The size last asked for, with the scale.
@@ -99,6 +102,7 @@ pub fn open(mtm: MainThreadMarker, host: &str) {
         attempt: Cell::new(0),
         connected: Cell::new(false),
         was_connected: Cell::new(false),
+        cancelled: Cell::new(false),
         picture: RefCell::default(),
         drawn: Cell::new(None),
         asked: Cell::default(),
@@ -136,6 +140,7 @@ impl Session {
         self.attempt.set(attempt);
         self.connected.set(false);
         self.was_connected.set(false);
+        self.cancelled.set(false);
         self.picture.take();
         self.status.busy(&format!("Connecting to {}…", self.host));
 
@@ -215,6 +220,7 @@ impl Session {
                 let sheet = prompts::certificate(mtm, &self.window, &cert, move |accept| {
                     if let Some(session) = find(id) {
                         session.sheet.take();
+                        session.cancelled.set(accept == 0);
                         session.send(&ToSession::CertReply { accept });
                     }
                 });
@@ -235,7 +241,8 @@ impl Session {
                 *self.sheet.borrow_mut() = Some(sheet);
             }
             Some(FromSession::Ended { error, info }) => {
-                self.ended(ending::classify(&error, &info, self.was_connected.get(), &self.host));
+                let ending = ending::classify(&error, &info, self.was_connected.get(), &self.host);
+                self.ended(ending.filter(|_| !self.cancelled.get()));
             }
             Some(FromSession::BadArgs) => self.ended(Some(Ending {
                 title: "Couldn’t Connect",
@@ -249,6 +256,7 @@ impl Session {
     }
 
     fn sign_in(&self, answer: Option<(String, String)>) {
+        self.cancelled.set(answer.is_none());
         let reply = match answer {
             Some((name, password)) => {
                 *self.username.borrow_mut() = name.clone();
