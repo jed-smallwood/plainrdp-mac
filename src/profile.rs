@@ -122,6 +122,7 @@ pub struct Profile {
     pub clipboard: bool,
     pub audio: Audio,
     pub microphone: bool,
+    pub printers: bool,
     pub share_home: bool,
 
     pub gateway: String,
@@ -168,6 +169,7 @@ impl Default for Profile {
             clipboard: true,
             audio: Audio::Local,
             microphone: false,
+            printers: false,
             share_home: false,
             gateway: String::new(),
             network: Network::Auto,
@@ -316,6 +318,7 @@ impl Profile {
                     }
                 }
                 "audiocapturemode" => p.microphone = int() != 0,
+                "redirectprinters" => p.printers = int() != 0,
                 "drivestoredirect" => drives = value.trim().to_string(),
                 "gatewayhostname" => p.gateway = value.trim().to_string(),
                 "gatewayusagemethod" => gateway_usage = int(),
@@ -395,6 +398,7 @@ impl Profile {
         };
         put("audiomode", "i", audio);
         put("audiocapturemode", "i", b(self.microphone));
+        put("redirectprinters", "i", b(self.printers));
         let kept_drives = self
             .other
             .iter()
@@ -603,6 +607,11 @@ pub fn import_file(path: &Path) -> io::Result<(Profile, Vec<&'static str>)> {
     if profile.share_home {
         profile.share_home = false;
         reset.push("home folder sharing");
+    }
+    // Anyone could have made the file, and it's their computer that would listen.
+    if profile.microphone {
+        profile.microphone = false;
+        reset.push("the microphone");
     }
     // A password manager reference would let the file's author pick which
     // of your secrets is sent to the computer the file names.

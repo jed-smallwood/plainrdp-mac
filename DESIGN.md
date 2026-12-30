@@ -194,8 +194,8 @@ To release: set the version in `Cargo.toml`, merge, and push a tag such as
 Milestones 1 and 2 decide whether the rest is worth building. Milestone 1 has no
 saved anything: nothing to migrate if it's thrown away.
 
-Later, if wanted: sharing printers, the microphone and SSH keys, all
-displays at once.
+Later, if wanted: sharing SSH keys, and all displays at once. A Mac window can't span
+displays, so that takes one window for each.
 
 ## Signing
 

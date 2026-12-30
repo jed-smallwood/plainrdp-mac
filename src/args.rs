@@ -35,6 +35,12 @@ pub fn build(p: &Profile, (width, height, scale): Size) -> Result<Vec<String>, S
         }
         .into(),
     );
+    if p.microphone {
+        args.push("/microphone".into());
+    }
+    if p.printers {
+        args.push("/printer".into());
+    }
     if p.share_home
         && let Some(home) = std::env::home_dir()
     {
@@ -94,6 +100,19 @@ mod tests {
             args.join(" "),
             "/v:pc /size:1600x900 /scale-desktop:200 +dynamic-resolution /bpp:32 +clipboard /sound /network:auto /gfx"
         );
+    }
+
+    #[test]
+    fn devices_are_shared_only_if_asked() {
+        let p = Profile {
+            microphone: true,
+            printers: true,
+            ..Profile::new_for_host("pc")
+        };
+        let args = build(&p, SIZE).unwrap();
+        assert!(args.contains(&"/microphone".into()) && args.contains(&"/printer".into()));
+        let args = build(&Profile::new_for_host("pc"), SIZE).unwrap();
+        assert!(!args.iter().any(|a| a.contains("microphone") || a.contains("printer")));
     }
 
     #[test]
