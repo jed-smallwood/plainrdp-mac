@@ -7,10 +7,14 @@ pub struct PrContext {
     _private: [u8; 0],
 }
 
-/// Clipboard kinds; the clipboard isn't used yet.
-type PrClip = c_int;
+/// Clipboard kinds: UTF-16 text, a PNG, a Windows bitmap, or files.
+pub type PrClip = c_int;
+pub const PR_CLIP_TEXT: PrClip = 0;
+pub const PR_CLIP_PNG: PrClip = 1;
+pub const PR_CLIP_DIB: PrClip = 2;
+pub const PR_CLIP_FILES: PrClip = 3;
 
-/// All of them have to be set, except those of the clipboard.
+/// All of them have to be set.
 #[repr(C)]
 pub struct PrCallbacks {
     pub user: *mut c_void,
@@ -46,6 +50,7 @@ pub struct PrCallbacks {
     pub pointer: Option<unsafe extern "C" fn(*mut c_void, *const u8, u32, u32, u32, u32)>,
     pub copied: Option<unsafe extern "C" fn(*mut c_void, PrClip, *const c_void, usize)>,
     pub paste: Option<unsafe extern "C" fn(*mut c_void, PrClip, *mut usize) -> *mut c_void>,
+    pub took_files: Option<unsafe extern "C" fn(user: *mut c_void, ok: c_int)>,
 }
 
 unsafe extern "C" {
@@ -61,6 +66,8 @@ unsafe extern "C" {
     pub fn pr_key(pc: *mut PrContext, down: c_int, repeat: c_int, key: u32);
     pub fn pr_mouse(pc: *mut PrContext, flags: u16, x: u16, y: u16);
     pub fn pr_mouse_ext(pc: *mut PrContext, flags: u16, x: u16, y: u16);
+    pub fn pr_offer_clip(pc: *mut PrContext, has_text: c_int, has_picture: c_int, has_files: c_int);
+    pub fn pr_take_files(pc: *mut PrContext);
     pub fn pr_text(pc: *mut PrContext, utf16: *const u16, len: usize);
     pub fn pr_can_type(pc: *mut PrContext, utf16: *const u16, len: usize) -> c_int;
     pub fn pr_locks(pc: *mut PrContext, flags: u32);

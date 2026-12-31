@@ -97,6 +97,9 @@ const KEY_COLOR: &str = "x-plainrdp color";
 const KEY_AVATAR: &str = "x-plainrdp avatar";
 const KEY_SEPARATE: &str = "x-plainrdp separate window";
 const KEY_PASSWORD_REF: &str = "x-plainrdp password ref";
+const KEY_SSH_KEYS: &str = "x-plainrdp ssh keys";
+const KEY_SSH_HOST: &str = "x-plainrdp ssh address";
+const KEY_SSH_USER: &str = "x-plainrdp ssh user";
 const KEY_DESKTOP_LOGIN: &str = "x-plainrdp desktop login";
 const KEY_DESKTOP_USER: &str = "x-plainrdp desktop user";
 const KEY_DESKTOP_PASSWORD_ONLY: &str = "x-plainrdp desktop password only";
@@ -122,6 +125,13 @@ pub struct Profile {
     pub clipboard: bool,
     pub audio: Audio,
     pub microphone: bool,
+    pub printers: bool,
+    /// Git there may use the keys of this computer (see `sshkeys`).
+    pub ssh_keys: bool,
+    /// Where SSH is, if not at the usual port of the computer: an address, a
+    /// port or both.
+    pub ssh_host: String,
+    pub ssh_user: String,
     pub share_home: bool,
 
     pub gateway: String,
@@ -168,6 +178,10 @@ impl Default for Profile {
             clipboard: true,
             audio: Audio::Local,
             microphone: false,
+            printers: false,
+            ssh_keys: false,
+            ssh_host: String::new(),
+            ssh_user: String::new(),
             share_home: false,
             gateway: String::new(),
             network: Network::Auto,
@@ -316,6 +330,10 @@ impl Profile {
                     }
                 }
                 "audiocapturemode" => p.microphone = int() != 0,
+                "redirectprinters" => p.printers = int() != 0,
+                KEY_SSH_KEYS => p.ssh_keys = int() != 0,
+                KEY_SSH_HOST => p.ssh_host = value.trim().to_string(),
+                KEY_SSH_USER => p.ssh_user = value.trim().to_string(),
                 "drivestoredirect" => drives = value.trim().to_string(),
                 "gatewayhostname" => p.gateway = value.trim().to_string(),
                 "gatewayusagemethod" => gateway_usage = int(),
@@ -395,6 +413,16 @@ impl Profile {
         };
         put("audiomode", "i", audio);
         put("audiocapturemode", "i", b(self.microphone));
+        put("redirectprinters", "i", b(self.printers));
+        if self.ssh_keys {
+            put(KEY_SSH_KEYS, "i", "1");
+        }
+        if !self.ssh_host.is_empty() {
+            put(KEY_SSH_HOST, "s", &self.ssh_host);
+        }
+        if !self.ssh_user.is_empty() {
+            put(KEY_SSH_USER, "s", &self.ssh_user);
+        }
         let kept_drives = self
             .other
             .iter()
@@ -603,6 +631,16 @@ pub fn import_file(path: &Path) -> io::Result<(Profile, Vec<&'static str>)> {
     if profile.share_home {
         profile.share_home = false;
         reset.push("home folder sharing");
+    }
+    // Anyone could have made the file, and it's their computer that would listen.
+    if profile.microphone {
+        profile.microphone = false;
+        reset.push("the microphone");
+    }
+    // The computer that the file names could sign in elsewhere as the user.
+    if profile.ssh_keys {
+        profile.ssh_keys = false;
+        reset.push("sharing SSH keys");
     }
     // A password manager reference would let the file's author pick which
     // of your secrets is sent to the computer the file names.
@@ -828,15 +866,20 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Work.rdp");
         let risky = "full address:s:h\r\ndrivestoredirect:s:*\r\n\
-                     x-plainrdp certificates:s:ignore\r\nx-plainrdp extra args:s:/drive:root,/\r\n";
+                     x-plainrdp certificates:s:ignore\r\nx-plainrdp extra args:s:/drive:root,/\r\nx-plainrdp ssh keys:i:1\r\n";
         fs::write(&path, encode(risky)).unwrap();
         let (p, reset) = import_file(&path).unwrap();
         assert_eq!(p.name, "Work");
         assert_eq!(p.certificates, CertPolicy::Ask);
-        assert!(p.extra_args.is_empty() && !p.share_home);
+        assert!(p.extra_args.is_empty() && !p.share_home && !p.ssh_keys);
         assert_eq!(
             reset,
-            ["certificate checking", "extra arguments", "home folder sharing"]
+            [
+                "certificate checking",
+                "extra arguments",
+                "home folder sharing",
+                "sharing SSH keys"
+            ]
         );
         assert!(!p.to_rdp().contains("/drive:root"));
 
@@ -846,6 +889,22 @@ mod tests {
         assert_eq!(p.certificates, CertPolicy::TrustFirstUse);
         assert!(reset.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_ssh_keys_settings() {
+        let p = Profile {
+            ssh_keys: true,
+            ssh_host: "dev:2222".into(),
+            ssh_user: "me".into(),
+            ..Default::default()
+        };
+        let q = Profile::parse(&p.to_rdp());
+        assert_eq!(
+            (q.ssh_keys, q.ssh_host.as_str(), q.ssh_user.as_str()),
+            (true, "dev:2222", "me")
+        );
+        assert!(!Profile::default().to_rdp().contains("ssh"));
     }
 
     #[test]

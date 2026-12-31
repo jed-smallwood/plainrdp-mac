@@ -1,10 +1,11 @@
 /* A pretend computer to test the app with: it draws a picture, says on stdout
- * what it's told, and copies and pastes text. It listens on this computer only,
+ * what it's told, and copies and pastes text and files. It listens on this computer only,
  * and takes any user name. It isn't part of the app.
  *
  *   test-server PORT CERTIFICATE KEY
  *
- * Ctrl+C copies "Hello from the computer" and Ctrl+V pastes. Clicks leave a mark. */
+ * Ctrl+C copies "Hello from the computer", Ctrl+F copies a file and a folder with
+ * a file, and Ctrl+V pastes text or files. Clicks leave a mark. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 #include <freerdp/freerdp.h>
 #include <freerdp/listener.h>
 #include <freerdp/server/cliprdr.h>
+#include <freerdp/utils/cliprdr_utils.h>
 #include <winpr/crt.h>
 #include <winpr/ssl.h>
 #include <winpr/synch.h>
@@ -37,6 +39,7 @@ typedef struct
 	HANDLE vcm;
 	CliprdrServerContext* clip;
 	BOOL active, ctrl;
+	UINT32 app_files; /* the app's format for files, if it offers some */
 } Peer;
 
 /* -- Picture ---------------------------------------------------------------- */
@@ -106,6 +109,100 @@ static BOOL mark(rdpContext* context, UINT32 x, UINT32 y)
 
 /* -- Clipboard -------------------------------------------------------------- */
 
+#define FILES_FORMAT 0xC123
+#define FILES_NAME "FileGroupDescriptorW"
+
+static const struct
+{
+	const char *name, *text;
+} g_files[] = { { "hello.txt", "Hello from a file" },
+	            { "folder", NULL },
+	            { "folder\\inner.txt", "Hello from a folder" } };
+
+static UINT send_file_list(CliprdrServerContext* clip)
+{
+	FILEDESCRIPTORW files[ARRAYSIZE(g_files)] = { 0 };
+	for (size_t i = 0; i < ARRAYSIZE(g_files); i++)
+	{
+		files[i].dwFlags = FD_ATTRIBUTES | FD_FILESIZE;
+		files[i].dwFileAttributes = g_files[i].text ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_DIRECTORY;
+		files[i].nFileSizeLow = g_files[i].text ? (DWORD)strlen(g_files[i].text) : 0;
+		for (size_t c = 0; g_files[i].name[c]; c++)
+			files[i].cFileName[c] = (WCHAR)g_files[i].name[c];
+	}
+	BYTE* data = NULL;
+	UINT32 size = 0;
+	if (cliprdr_serialize_file_list(files, ARRAYSIZE(files), &data, &size) != CHANNEL_RC_OK)
+		return ERROR_INTERNAL_ERROR;
+	CLIPRDR_FORMAT_DATA_RESPONSE response = { 0 };
+	response.common.msgType = CB_FORMAT_DATA_RESPONSE;
+	response.common.msgFlags = CB_RESPONSE_OK;
+	response.common.dataLen = size;
+	response.requestedFormatData = data;
+	const UINT rc = clip->ServerFormatDataResponse(clip, &response);
+	free(data);
+	return rc;
+}
+
+/* The app reads one of g_files. */
+static UINT clip_contents_request(CliprdrServerContext* clip,
+                                  const CLIPRDR_FILE_CONTENTS_REQUEST* request)
+{
+	const UINT32 i = request->listIndex;
+	const char* text = i < ARRAYSIZE(g_files) ? g_files[i].text : NULL;
+	const UINT64 length = text ? strlen(text) : 0;
+	CLIPRDR_FILE_CONTENTS_RESPONSE response = { 0 };
+	response.common.msgType = CB_FILECONTENTS_RESPONSE;
+	response.common.msgFlags = text ? CB_RESPONSE_OK : CB_RESPONSE_FAIL;
+	response.streamId = request->streamId;
+	if (text && (request->dwFlags & FILECONTENTS_SIZE))
+	{
+		response.cbRequested = sizeof(length);
+		response.requestedData = (const BYTE*)&length;
+	}
+	else if (text && request->nPositionHigh == 0 && request->nPositionLow <= length)
+	{
+		response.cbRequested = MIN(request->cbRequested, (UINT32)length - request->nPositionLow);
+		response.requestedData = (const BYTE*)text + request->nPositionLow;
+	}
+	SAY("read %s", text ? g_files[i].name : "?");
+	return clip->ServerFileContentsResponse(clip, &response);
+}
+
+/* The app's files: say what they are, and ask for the first one. */
+static UINT pasted_files(CliprdrServerContext* clip, const CLIPRDR_FORMAT_DATA_RESPONSE* response)
+{
+	FILEDESCRIPTORW* files = NULL;
+	UINT32 count = 0;
+	if (cliprdr_parse_file_list(response->requestedFormatData, response->common.dataLen, &files,
+	                            &count) != CHANNEL_RC_OK)
+		count = 0;
+	for (UINT32 i = 0; i < count; i++)
+	{
+		printf("pasted file ");
+		for (size_t c = 0; c < ARRAYSIZE(files[i].cFileName) && files[i].cFileName[c]; c++)
+			printf("%c", (char)files[i].cFileName[c]);
+		SAY(" %u", (unsigned)files[i].nFileSizeLow);
+	}
+	CLIPRDR_FILE_CONTENTS_REQUEST request = { 0 };
+	request.common.msgType = CB_FILECONTENTS_REQUEST;
+	request.streamId = 1;
+	request.dwFlags = FILECONTENTS_RANGE;
+	request.cbRequested = count > 0 ? files[0].nFileSizeLow : 0;
+	free(files);
+	if (count == 0)
+		SAY("pasted no files");
+	return count > 0 ? clip->ServerFileContentsRequest(clip, &request) : CHANNEL_RC_OK;
+}
+
+static UINT clip_contents_response(CliprdrServerContext* clip,
+                                   const CLIPRDR_FILE_CONTENTS_RESPONSE* response)
+{
+	(void)clip;
+	SAY("contents %.*s", (int)response->cbRequested, (const char*)response->requestedData);
+	return CHANNEL_RC_OK;
+}
+
 static UINT clip_capabilities(CliprdrServerContext* clip, const CLIPRDR_CAPABILITIES* caps)
 {
 	(void)clip;
@@ -115,12 +212,19 @@ static UINT clip_capabilities(CliprdrServerContext* clip, const CLIPRDR_CAPABILI
 
 static UINT clip_format_list(CliprdrServerContext* clip, const CLIPRDR_FORMAT_LIST* list)
 {
+	Peer* peer = (Peer*)clip->custom;
+	peer->app_files = 0;
 	printf("offered");
 	for (UINT32 i = 0; i < list->numFormats; i++)
+	{
+		const char* name = list->formats[i].formatName;
+		if (name && strcmp(name, FILES_NAME) == 0)
+			peer->app_files = list->formats[i].formatId;
 		printf(" %s", list->formats[i].formatId == CF_UNICODETEXT ? "text"
 		              : list->formats[i].formatId == CF_DIB       ? "dib"
 		              : list->formats[i].formatName               ? list->formats[i].formatName
 		                                                          : "?");
+	}
 	SAY("%s", "");
 	CLIPRDR_FORMAT_LIST_RESPONSE response = { 0 };
 	response.common.msgType = CB_FORMAT_LIST_RESPONSE;
@@ -138,6 +242,8 @@ static UINT clip_format_list_response(CliprdrServerContext* clip,
 
 static UINT clip_data_request(CliprdrServerContext* clip, const CLIPRDR_FORMAT_DATA_REQUEST* request)
 {
+	if (request->requestedFormatId == FILES_FORMAT)
+		return send_file_list(clip);
 	WCHAR text[ARRAYSIZE(g_text)] = { 0 };
 	for (size_t i = 0; i < ARRAYSIZE(g_text); i++)
 		text[i] = (WCHAR)g_text[i];
@@ -153,7 +259,8 @@ static UINT clip_data_request(CliprdrServerContext* clip, const CLIPRDR_FORMAT_D
 static UINT clip_data_response(CliprdrServerContext* clip,
                                const CLIPRDR_FORMAT_DATA_RESPONSE* response)
 {
-	(void)clip;
+	if (((Peer*)clip->custom)->app_files)
+		return pasted_files(clip, response);
 	printf("pasted ");
 	const BYTE* data = response->requestedFormatData;
 	for (UINT32 i = 0; data && i + 1 < response->common.dataLen && (data[i] || data[i + 1]); i += 2)
@@ -172,6 +279,11 @@ static void clip_start(Peer* peer)
 	clip->rdpcontext = &peer->context;
 	clip->useLongFormatNames = TRUE;
 	clip->autoInitializationSequence = TRUE;
+	clip->streamFileClipEnabled = TRUE;
+	clip->fileClipNoFilePaths = TRUE;
+	clip->hasHugeFileSupport = TRUE;
+	clip->ClientFileContentsRequest = clip_contents_request;
+	clip->ClientFileContentsResponse = clip_contents_response;
 	clip->ClientCapabilities = clip_capabilities;
 	clip->ClientFormatList = clip_format_list;
 	clip->ClientFormatListResponse = clip_format_list_response;
@@ -182,9 +294,10 @@ static void clip_start(Peer* peer)
 		SAY("the clipboard didn't start");
 }
 
-static void clip_copy(Peer* peer)
+static void clip_copy(Peer* peer, BOOL files)
 {
-	CLIPRDR_FORMAT format = { .formatId = CF_UNICODETEXT };
+	CLIPRDR_FORMAT format = { .formatId = files ? FILES_FORMAT : CF_UNICODETEXT,
+		                      .formatName = files ? FILES_NAME : NULL };
 	CLIPRDR_FORMAT_LIST list = { 0 };
 	list.common.msgType = CB_FORMAT_LIST;
 	list.numFormats = 1;
@@ -198,7 +311,7 @@ static void clip_paste(Peer* peer)
 	CLIPRDR_FORMAT_DATA_REQUEST request = { 0 };
 	request.common.msgType = CB_FORMAT_DATA_REQUEST;
 	request.common.dataLen = 4;
-	request.requestedFormatId = CF_UNICODETEXT;
+	request.requestedFormatId = peer->app_files ? peer->app_files : CF_UNICODETEXT;
 	if (peer->clip)
 		(void)peer->clip->ServerFormatDataRequest(peer->clip, &request);
 }
@@ -213,7 +326,9 @@ static BOOL on_key(rdpInput* input, UINT16 flags, UINT8 code)
 	if (code == 0x1D)
 		peer->ctrl = down;
 	else if (down && peer->ctrl && code == 0x2E)
-		clip_copy(peer);
+		clip_copy(peer, FALSE);
+	else if (down && peer->ctrl && code == 0x21)
+		clip_copy(peer, TRUE);
 	else if (down && peer->ctrl && code == 0x2F)
 		clip_paste(peer);
 	return TRUE;

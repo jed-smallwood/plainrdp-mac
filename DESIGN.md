@@ -1,6 +1,7 @@
 # Design
 
-Early days: milestone 1 is written, but hasn't connected to a real computer yet.
+Milestones 1 to 4 are written and tested against a pretend computer on GitHub's
+Macs, but not yet used with a real one.
 "Proposed" and "To check" mark what isn't settled.
 
 ## Goal
@@ -52,7 +53,15 @@ shortcuts, trackpad, full screen and Keychain.
 | Messages between the two; the picture's shared memory | `src/ipc.rs`, `frame.rs` | Linux's |
 | What the keyboard does | `src/keys.rs` | New |
 | How a session ended, in words | `src/ending.rs` | Android's |
-| Menus, and where to connect | `src/app/mod.rs` | New |
+| Saved connections, as `.rdp` files; FreeRDP's arguments | `src/profile.rs`, `args.rs` | Linux's |
+| 1Password and Proton Pass | `src/managers.rs` | Linux's |
+| Sharing SSH keys; its window side | `src/sshkeys/`, `src/app/keys.rs` | Linux's |
+| Pictures from Windows' clipboard | `src/dib.rs`, `picture.rs` | Android's |
+| Menus, and starting up | `src/app/mod.rs` | New |
+| The main window and the Overview | `src/app/library.rs`, `overview.rs` | New, after Linux's |
+| Editing a connection | `src/app/editor.rs` | New, after Linux's |
+| Keychain; the clipboard | `src/app/keychain.rs`, `clipboard.rs` | New |
+| A computer to test with | `native/test-server.c`, `tests/` | New |
 | The app's end of a session's process | `src/app/connection.rs` | Linux's `session.rs` |
 | A session's window; its questions | `src/app/window.rs`, `prompts.rs` | New |
 | A session's screen, keys and mouse | `src/app/view.rs`, an `NSView` | New |
@@ -132,14 +141,41 @@ Mac:
   loses the focus.
 - Caps Lock comes as a change of state, not a press and a release.
 
+### Connections
+
+One `.rdp` file each, as on Linux, in
+`~/Library/Application Support/PlainRDP/connections`. Settings that only the Linux
+app has are kept when a file is saved here. Passwords are never in the files.
+
+A file opened from the Finder is added but not connected to, since it could come
+from anyone.
+
 ### Copy and paste
 
-Text and pictures, as on Android. The Mac doesn't announce clipboard changes, so
+Text and pictures, as on Android. The computer is told only what kind of thing there
+is, and gets it when somebody pastes. The session's process, not the app, reads
+pictures from the computer, as they're the riskiest thing it sends. The Mac doesn't announce clipboard changes, so
 the app checks `NSPasteboard`'s change count while a session is in front.
 
-Files come later. FreeRDP has support for them on the Mac's pasteboard
-(`WITH_CLIPRDR_FILE_APPLE`), which fetches them when they're pasted, so no FUSE
-is needed. It works on the pasteboard directly, from the session's process.
+Files go through FreeRDP's own support for the Mac's pasteboard
+(`WITH_CLIPRDR_FILE_APPLE`), so no FUSE is needed. That works on the pasteboard
+from the session's process, but only when the app says so, as the app decides whose
+copy counts. The computer's files are empty stand-ins until something such as the
+Finder reads them. They're gone when the session ends.
+
+### SSH keys
+
+As on Linux: `ssh` runs beside a session and forwards an agent of PlainRDP's own,
+which only lists keys and signs, and reports each use. Threads wait where Linux has
+async code. On the Mac:
+
+- The sockets are in the user's temporary folder, which others can't open. macOS
+  takes paths of up to 103 bytes, so their names are short.
+- Nothing like Linux's `PR_SET_PDEATHSIG` ends Proton Pass's agent if PlainRDP
+  crashes. A small shell script around it does, when its input closes.
+- An SSH password is kept with its account, and isn't sent to another.
+
+`tools/test-ssh-keys.sh` tests it against a real SSH server, also on Linux.
 
 ## Building
 
@@ -173,8 +209,8 @@ To release: set the version in `Cargo.toml`, merge, and push a tag such as
 Milestones 1 and 2 decide whether the rest is worth building. Milestone 1 has no
 saved anything: nothing to migrate if it's thrown away.
 
-Later, if wanted: copying files, 1Password and Proton Pass, desktop login, sharing
-SSH keys, folder sharing.
+Later, if wanted: all displays at once. A Mac window can't span
+displays, so that takes one window for each.
 
 ## Signing
 
@@ -186,7 +222,5 @@ SSH keys, folder sharing.
 
 ## Open questions
 
-- Are connections kept as `.rdp` files, as on Linux, or in one JSON file, as on
-  Android? Needed by milestone 3.
 - Newer macOS asks before an app may reach the local network. What must the
   bundle declare, and does an ad hoc signature make it ask again after updates?

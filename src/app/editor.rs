@@ -104,10 +104,15 @@ pub struct Editor {
     audio: Retained<NSPopUpButton>,
     clipboard: Retained<NSButton>,
     home: Retained<NSButton>,
+    microphone: Retained<NSButton>,
+    printers: Retained<NSButton>,
     network: Retained<NSPopUpButton>,
     gateway: Retained<NSTextField>,
     certificates: Retained<NSPopUpButton>,
     extra: Retained<NSTextField>,
+    ssh_keys: Retained<NSButton>,
+    ssh_host: Retained<NSTextField>,
+    ssh_user: Retained<NSTextField>,
     save: Retained<NSButton>,
     /// Rows that come and go.
     grid: RefCell<Option<Retained<NSGridView>>>,
@@ -260,6 +265,8 @@ pub fn open(
         ),
         clipboard: checkbox(mtm, "Copy and paste between computers", p.clipboard),
         home: checkbox(mtm, "Show my home folder as a drive there", p.share_home),
+        microphone: checkbox(mtm, "Let the computer use my microphone", p.microphone),
+        printers: checkbox(mtm, "Printers", p.printers),
         network: ui::popup(
             mtm,
             &["Detect Automatically", "Local Network", "Broadband", "Slow Connection"],
@@ -285,6 +292,9 @@ pub fn open(
             },
         ),
         extra: field(mtm, &p.extra_args, "Such as /gfx:AVC444"),
+        ssh_keys: checkbox(mtm, "Git there can use this Mac’s keys", p.ssh_keys),
+        ssh_host: field(mtm, &p.ssh_host, "Only if it isn’t the computer’s own"),
+        ssh_user: field(mtm, &p.ssh_user, "Only if it’s another one"),
         save: ui::button(mtm, "Save", || {}),
         grid: RefCell::default(),
         desktop_grid: RefCell::default(),
@@ -378,10 +388,18 @@ impl Editor {
             mtm,
             &[
                 ("Sound:", &self.audio),
+                ("", &self.microphone),
                 ("Share:", &self.clipboard),
+                ("", &self.printers),
                 ("", &self.home),
                 ("", &drive_note),
             ],
+        );
+        let ssh_note = ui::note(
+            mtm,
+            "For a Linux computer with an SSH server, while you’re connected. The keys stay on this Mac, and PlainRDP \
+             says when one is used. Leave it off for computers you don’t trust with that.",
+            FIELD,
         );
         let advanced = form(
             mtm,
@@ -390,6 +408,10 @@ impl Editor {
                 ("Gateway:", &self.gateway),
                 ("Certificates:", &self.certificates),
                 ("FreeRDP options:", &self.extra),
+                ("SSH keys:", &self.ssh_keys),
+                ("SSH address:", &self.ssh_host),
+                ("SSH user name:", &self.ssh_user),
+                ("", &ssh_note),
             ],
         );
         let pages: [(&str, Vec<&NSView>); 4] = [
@@ -671,11 +693,16 @@ impl Editor {
         p.audio = [Audio::Local, Audio::Remote, Audio::Off][index(&self.audio).min(2)];
         p.clipboard = is_on(&self.clipboard);
         p.share_home = is_on(&self.home);
+        p.microphone = is_on(&self.microphone);
+        p.printers = is_on(&self.printers);
         p.network = [Network::Auto, Network::Lan, Network::Broadband, Network::Modem][index(&self.network).min(3)];
         p.gateway = value(&self.gateway);
         p.certificates =
             [CertPolicy::Ask, CertPolicy::TrustFirstUse, CertPolicy::Ignore][index(&self.certificates).min(2)];
         p.extra_args = value(&self.extra);
+        p.ssh_keys = is_on(&self.ssh_keys);
+        p.ssh_host = value(&self.ssh_host);
+        p.ssh_user = value(&self.ssh_user);
         crate::args::build(&p, (800, 600, 100)).map_err(|e| (3, e))?;
 
         p.password_ref = match self.source.manager() {

@@ -17,9 +17,8 @@ plain, native app around it. There are apps for
 [Android tablets](https://github.com/jed-smallwood/plainrdp-android) too.
 
 > [!NOTE]
-> This is early work, and hasn't been used much with real computers yet. It
-> doesn't save connections or passwords, and copy and paste between the Mac and
-> the remote desktop isn't there yet. See [what's next](#whats-next).
+> This is early work, and hasn't been used much with real computers yet. See
+> [what's next](#whats-next).
 
 ## What it does
 
@@ -27,6 +26,17 @@ plain, native app around it. There are apps for
   Option+Left moves by a word.
 - **Sharp on Retina displays.** The remote desktop follows the window's size and
   your display's scale.
+- **Copy and paste.** Text, pictures and files go both ways. The computer gets what
+  you copied only when you paste it there.
+- **Your connections, one click away.** Give each a picture or a colour, and
+  import the `.rdp` files you have.
+- **Tabs, and an Overview.** Sessions open in the Mac's own tabs, and the Overview
+  shows them all live.
+- **Passwords where they belong.** In your keychain, 1Password or Proton Pass.
+- **Your things there, if you want.** A connection can show your home folder as a
+  drive, print on your printers, and use your microphone.
+- **Your SSH keys, without copying them.** Git on a remote Linux computer can use
+  this Mac's keys while you're connected. [More on that](#use-your-ssh-keys-remotely).
 - **One crash doesn't take the rest.** Each session runs in its own process.
 - **Comes back by itself.** If the connection drops, PlainRDP tries again.
 - **Sound and smooth video.** You hear the computer on the Mac, and the Mac's own
@@ -48,6 +58,9 @@ PlainRDP needs macOS 14 or newer.
    notarized by Apple. Go to System Settings › Privacy & Security and click **Open
    Anyway**. On a Mac that your employer manages, ask them first.
 
+Saved passwords belong to the exact version that saved them, also because of that.
+After an update, macOS asks for each one the first time: choose **Always Allow**.
+
 ## In a session
 
 | On the Mac | In the session |
@@ -63,6 +76,9 @@ PlainRDP needs macOS 14 or newer.
 | Control+click | Right-click |
 
 - Cmd+Q, W, H, M and comma stay the Mac's own. Control+Cmd+F is full screen.
+- Control+Cmd+O shows the Overview. Cmd+Shift+[ and ] go to the tab beside.
+- Option+Cmd+L types a user name and password into a login screen, if the
+  connection has a desktop login.
 - **In a Linux terminal, use Cmd+Shift+C to copy.** Cmd+C arrives as Ctrl+C, which
   stops the running program.
 - Ctrl+Alt+Del and the Windows key by itself are in the Session menu.
@@ -71,12 +87,32 @@ If something goes wrong, Show Log opens the session's log, which is in
 `~/Library/Logs/PlainRDP`. It can contain names of computers and users, so look
 through it before you share it.
 
+## Use your SSH keys remotely
+
+With **Edit Connection › Advanced › SSH keys** on, `git push` in the remote desktop
+works without any key or password manager there. PlainRDP runs `ssh` beside the
+session and forwards an SSH agent from this Mac, which does the signing.
+
+- It uses the keys in Proton Pass, 1Password (with its SSH agent turned on) and
+  this Mac's own SSH agent, all together.
+- The remote computer needs to run Linux and an SSH server that allows agent
+  forwarding (most do). PlainRDP signs in with your own SSH setup if it can, and
+  otherwise with the connection's desktop login or a password it asks for.
+- It looks for that server at the computer's own address, on SSH's usual port.
+  If it's elsewhere, enter an address, a port, both (`r2d2:2222`), or a name from
+  your `~/.ssh/config` under **SSH address**.
+- The first time, it asks to add `~/.ssh/plainrdp.conf` there and a line for it
+  at the top of `~/.ssh/config`. They only matter while you're connected, and
+  only for sign-ins as `git`, as Git hosts use.
+- PlainRDP shows a message each time a key is used, saying which computer, which
+  key and what for. It doesn't ask first, so while you're connected, programs in
+  your account there and the computer's administrators can use your keys too.
+  Leave this off for computers you don't trust with that.
+
 ## What's next
 
-1. Saved connections, with passwords in Keychain
-2. Copy and paste of text and pictures, and full screen done properly
-3. Tabs, and the Overview from the other PlainRDP apps
-4. A notarized release
+1. Using all displays at once
+2. A notarized release
 
 ## Build
 

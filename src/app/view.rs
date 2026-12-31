@@ -35,6 +35,8 @@ const WHEEL_NEGATIVE: u16 = 0x0100;
 const BACK: u16 = 0x0001;
 const FORWARD: u16 = 0x0002;
 
+/// The Mac's code for the Tab key.
+const TAB: u16 = 0x30;
 const SYNC_NUM_LOCK: u32 = 2;
 const SYNC_CAPS_LOCK: u32 = 4;
 
@@ -381,7 +383,10 @@ impl DesktopView {
     /// Whether it was for the session.
     fn shortcut(&self, event: &NSEvent) -> bool {
         let flags = event.modifierFlags();
-        if !flags.contains(NSEventModifierFlags::Command) || !self.has_keyboard() {
+        // Ctrl+Tab would go to the window's next tab, but apps there use it too.
+        // Shift+Cmd+] is still the Mac's.
+        let control_tab = event.keyCode() == TAB && flags.contains(NSEventModifierFlags::Control);
+        if !(flags.contains(NSEventModifierFlags::Command) || control_tab) || !self.has_keyboard() {
             return false;
         }
         let key = event

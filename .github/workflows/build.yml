@@ -65,6 +65,8 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      - name: Test sharing SSH keys
+        run: tools/test-ssh-keys.sh
       - name: Make the app
         run: |
           packaging/bundle.sh

@@ -12,6 +12,10 @@ use crate::profile::{DesktopLogin, Profile};
 const SIGN_IN: &str = "PlainRDP";
 const DESKTOP_LOGIN: &str = "PlainRDP Desktop Login";
 
+/// With the account before it, on a line of its own, so that a password isn't sent
+/// to another account after an edit.
+const SSH: &str = "PlainRDP SSH";
+
 /// errSecItemNotFound
 const NOT_FOUND: i32 = -25300;
 
@@ -78,6 +82,28 @@ pub fn set_desktop_password(id: &str, password: &str) -> Result<(), String> {
         return Ok(());
     }
     set_generic_password(DESKTOP_LOGIN, id, password.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// The password that signs in over SSH, to share keys (see `sshkeys`).
+pub fn ssh_password(id: &str, account: &str) -> Option<String> {
+    if id.is_empty() {
+        return None;
+    }
+    let kept = read(SSH, id)?;
+    let (kept_for, password) = kept.split_once('\n')?;
+    (kept_for == account).then(|| password.to_string())
+}
+
+/// An empty password is forgotten.
+pub fn set_ssh_password(id: &str, account: &str, password: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Ok(());
+    }
+    if password.is_empty() {
+        forget(SSH, id);
+        return Ok(());
+    }
+    set_generic_password(SSH, id, format!("{account}\n{password}").as_bytes()).map_err(|e| e.to_string())
 }
 
 /// What to type into the remote desktop's login screen: the user name, unless

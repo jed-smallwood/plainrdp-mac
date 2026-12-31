@@ -40,6 +40,8 @@ connection() {
 connection "Test Computer" 127.0.0.1:$port test-1 teal
 connection "Build Server" 127.0.0.1:1 test-2 orange
 connection "Office" office.example.com test-3 purple
+connection "Shares Keys" localhost:$port test-4 pink
+printf 'x-plainrdp ssh keys:i:1\r\n' >>"$connections/Shares Keys.rdp"
 
 # macOS asks before one program gets a password that another saved. This says that
 # this copy of the app may have it, which takes the keychain's password.
@@ -48,7 +50,9 @@ security create-keychain -p test "$keychain"
 security unlock-keychain -p test "$keychain"
 security list-keychains -d user -s "$keychain"
 security default-keychain -d user -s "$keychain"
-security add-generic-password -s PlainRDP -a "me@127.0.0.1:$port" -w secret -A "$keychain"
+for computer in 127.0.0.1 localhost; do
+    security add-generic-password -s PlainRDP -a "me@$computer:$port" -w secret -A "$keychain"
+done
 cdhash=$(codesign -dvvv build/PlainRDP.app 2>&1 | sed -n 's/^CDHash=//p')
 security set-generic-password-partition-list -s PlainRDP -S "apple-tool:,apple:,cdhash:$cdhash" -k test \
     "$keychain" >/dev/null
@@ -95,5 +99,14 @@ menu Window Overview
 shot overview-two
 menu File "New Connection…"
 shot editor
+press 'tell process "plainrdp" to click radio button "Advanced" of tab group 1 of sheet 1 of window 1'
+shot editor-advanced
+press 'key code 53'
+# There are no keys here, which it has to say.
+press 'keystroke "l" using command down'
+press 'keystroke "Shares Keys"'
+press 'key code 36'
+sleep 3
+shot keys
 pgrep -f "$app" >/dev/null
 echo "the app works"
