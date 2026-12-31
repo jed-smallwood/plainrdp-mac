@@ -14,10 +14,10 @@ use objc2_core_graphics::{
     CGBitmapInfo, CGColor, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
     CGImageByteOrderInfo,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 
-use super::window::Session;
+use super::window::{Session, State};
 use crate::frame::Reader;
 use crate::ipc::ToSession;
 use crate::keys::{self, Key, Keyboard};
@@ -35,7 +35,8 @@ const WHEEL_NEGATIVE: u16 = 0x0100;
 const BACK: u16 = 0x0001;
 const FORWARD: u16 = 0x0002;
 
-/// The Mac's code for the Tab key.
+/// The Mac's codes for some keys.
+const RETURN: u16 = 0x24;
 const TAB: u16 = 0x30;
 const SYNC_NUM_LOCK: u32 = 2;
 const SYNC_CAPS_LOCK: u32 = 4;
@@ -76,6 +77,13 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        /// The keyboard goes elsewhere in the window.
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            self.release_all();
+            unsafe { msg_send![super(self), resignFirstResponder] }
         }
 
         /// Counts from the top, as the desktop does.
@@ -248,6 +256,32 @@ define_class!(
             }
         }
 
+        /// Before the window gets it, so that it's only the desktop.
+        #[unsafe(method(toggleFullScreen:))]
+        fn toggle_full_screen(&self, _: Option<&AnyObject>) {
+            if let Some(session) = self.session() {
+                session.toggle_full_screen();
+            }
+        }
+
+        /// To a window of its own, or back.
+        #[unsafe(method(moveSession:))]
+        fn move_session(&self, _: Option<&AnyObject>) {
+            let Some(session) = self.session() else { return };
+            if session.is_in_tab() {
+                session.move_to_window(None, false, true);
+            } else {
+                session.move_to_tab();
+            }
+        }
+
+        #[unsafe(method(reconnectSession:))]
+        fn reconnect_session(&self, _: Option<&AnyObject>) {
+            if let Some(session) = self.session() {
+                session.reconnect();
+            }
+        }
+
         #[unsafe(method(disconnectSession:))]
         fn disconnect_session(&self, _: Option<&AnyObject>) {
             if let Some(session) = self.session() {
@@ -301,6 +335,14 @@ impl DesktopView {
         let Some(session) = self.session() else { return false };
         match item.action() {
             Some(a) if a == sel!(typeDesktopLogin:) => session.is_connected() && session.has_desktop_login(),
+            Some(a) if a == sel!(moveSession:) => {
+                item.setTitle(if session.is_in_tab() {
+                    ns_string!("Move to New Window")
+                } else {
+                    ns_string!("Move to Main Window")
+                });
+                true
+            }
             Some(a) if a == sel!(sendCtrlAltDel:) || a == sel!(pressWindowsKey:) => session.is_connected(),
             _ => true,
         }
@@ -401,6 +443,13 @@ impl DesktopView {
     }
 
     fn key_down(&self, event: &NSEvent) {
+        // The page over the desktop has a button for it.
+        if event.keyCode() == RETURN
+            && let Some(session) = self.session()
+            && matches!(session.state(), State::Ended(_))
+        {
+            return session.reconnect();
+        }
         let flags = event.modifierFlags().0 as u64;
         let keys = self
             .ivars()

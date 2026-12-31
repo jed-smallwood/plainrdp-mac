@@ -8,9 +8,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSButton, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSGridCellPlacement,
-    NSGridRowAlignment, NSGridView, NSImageView, NSPopUpButton, NSSecureTextField, NSTabView, NSTabViewItem,
-    NSTextField, NSTextFieldDelegate, NSView, NSWindow, NSWindowStyleMask,
+    NSAccessibility, NSButton, NSCellImagePosition, NSControlStateValueOff, NSControlStateValueOn,
+    NSControlTextEditingDelegate, NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSImageView, NSPopUpButton,
+    NSSecureTextField, NSTabView, NSTabViewItem, NSTextField, NSTextFieldDelegate, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSArray, NSNotification, NSObject, NSSize, ns_string};
 
@@ -82,7 +82,9 @@ pub struct Editor {
     face: Retained<NSImageView>,
     /// A new picture; an empty path takes the old one away.
     picture: RefCell<Option<PathBuf>>,
-    color: Retained<NSPopUpButton>,
+    /// As in `Profile`.
+    color: RefCell<String>,
+    swatches: Vec<(&'static str, Retained<NSButton>)>,
     name: Retained<NSTextField>,
     /// The name is the computer's until the user gives another.
     names_itself: Cell<bool>,
@@ -185,12 +187,6 @@ pub fn open(
     let window = new_window(mtm, NSSize::new(520.0, 560.0), NSWindowStyleMask::Titled);
     window.setTitle(&ui::text(title));
 
-    let color_names: Vec<String> = std::iter::once("Automatic".to_string())
-        .chain(PALETTE.iter().map(|(name, _)| name[..1].to_uppercase() + &name[1..]))
-        .collect();
-    let color_names: Vec<&str> = color_names.iter().map(String::as_str).collect();
-    let chosen_color = PALETTE.iter().position(|(n, _)| *n == p.color).map_or(0, |i| i + 1);
-
     let mut sizes = vec![None];
     sizes.extend(SIZES.iter().copied().map(Some));
     if !sizes.contains(&p.size) {
@@ -220,7 +216,19 @@ pub fn open(
         on_save: Box::new(on_save),
         face: ui::image_view(mtm, &avatar::of(p, 64.0), 64.0),
         picture: RefCell::default(),
-        color: ui::popup(mtm, &color_names, chosen_color),
+        color: RefCell::new(p.color.clone()),
+        swatches: PALETTE
+            .iter()
+            .map(|name| {
+                let title = ui::text(&(name[..1].to_uppercase() + &name[1..]));
+                let swatch = ui::button(mtm, "", || {});
+                swatch.setBordered(false);
+                swatch.setImagePosition(NSCellImagePosition::ImageOnly);
+                swatch.setToolTip(Some(&title));
+                swatch.setAccessibilityLabel(Some(&title));
+                (*name, swatch)
+            })
+            .collect(),
         name: field(mtm, &p.name, "Optional"),
         names_itself: Cell::new(p.name.is_empty() || p.name == p.host),
         host: field(mtm, &p.host, "Name or address"),
@@ -327,7 +335,9 @@ impl Editor {
         choose.setTag(1);
         remove.setTag(2);
         let pictures = ui::stack(mtm, false, 8.0, &[&choose, &remove]);
-        let looks = ui::stack(mtm, true, 8.0, &[&pictures, &self.color]);
+        let swatches: Vec<&NSView> = self.swatches.iter().map(|(_, s)| &***s as &NSView).collect();
+        let swatches = ui::stack(mtm, false, 2.0, &swatches);
+        let looks = ui::stack(mtm, true, 8.0, &[&pictures, &swatches]);
         let face = ui::stack(mtm, false, 14.0, &[&self.face, &looks]);
         let (item, desktop_item) = (
             ui::stack(mtm, false, 8.0, &[&self.source.item, &self.source.pick]),
@@ -511,16 +521,20 @@ impl Editor {
         ui::on_use(&self.save, run(Self::on_save));
         ui::on_use(&self.source.pick, run(|this| this.pick_item(false)));
         ui::on_use(&self.desktop.pick, run(|this| this.pick_item(true)));
-        for control in [
-            &self.color,
-            &self.source.choice,
-            &self.desktop.choice,
-            &self.mode,
-            &self.size,
-        ] {
+        for control in [&self.source.choice, &self.desktop.choice, &self.mode, &self.size] {
             ui::on_use(control, run(Self::update));
         }
         ui::on_use(&self.password_only, run(Self::update));
+        for (name, swatch) in &self.swatches {
+            let name = *name;
+            let weak = Rc::downgrade(self);
+            ui::on_use(swatch, move || {
+                if let Some(this) = weak.upgrade() {
+                    *this.color.borrow_mut() = name.to_string();
+                    this.update();
+                }
+            });
+        }
 
         let delegate = Delegate::new(mtm, self.clone());
         let as_field: &ProtocolObject<dyn NSTextFieldDelegate> = ProtocolObject::from_ref(&*delegate);
@@ -536,13 +550,16 @@ impl Editor {
 
         let mut p = self.original.clone();
         p.name = self.wanted_name();
-        p.color = self.chosen_color();
+        p.color = self.color.borrow().clone();
         let picture = match &*self.picture.borrow() {
             None => p.avatar_path().and_then(|path| ui::open_image(&path)),
             Some(path) => ui::open_image(path),
         };
         self.face
-            .setImage(Some(&avatar::draw(p.initials(), p.palette_entry().1, picture, 64.0)));
+            .setImage(Some(&avatar::draw(p.initials(), p.color_name(), picture, 64.0)));
+        for (name, swatch) in &self.swatches {
+            swatch.setImage(Some(&avatar::swatch(name, *name == p.color_name(), 24.0)));
+        }
 
         if let Some(grid) = &*self.grid.borrow() {
             let manager = self.source.manager();
@@ -580,11 +597,6 @@ impl Editor {
             name if name.is_empty() => value(&self.host),
             name => name,
         }
-    }
-
-    fn chosen_color(&self) -> String {
-        let chosen = index(&self.color).checked_sub(1).and_then(|i| PALETTE.get(i));
-        chosen.map(|(name, _)| name.to_string()).unwrap_or_default()
     }
 
     fn typed(self: &Rc<Self>, field: &NSTextField) {
@@ -679,7 +691,7 @@ impl Editor {
         p.host = value(&self.host);
         p.name = self.wanted_name();
         p.set_user(&value(&self.user));
-        p.color = self.chosen_color();
+        p.color = self.color.borrow().clone();
         p.screen = match (index(&self.mode), p.screen) {
             (0, _) => ScreenMode::Window,
             // The Mac has no such choice, but the Linux app does.

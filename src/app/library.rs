@@ -1,4 +1,5 @@
-//! The main window: saved connections in a sidebar, and the Overview.
+//! The main window: saved connections in a sidebar, the sessions' tabs in the title
+//! bar, and below them the Overview, a session, or a connection's page.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
@@ -9,33 +10,66 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSBezelStyle, NSColor, NSControlTextEditingDelegate, NSEvent, NSFont, NSImage, NSMenu,
-    NSMenuDelegate, NSModalResponseOK, NSSavePanel, NSScrollView, NSSplitViewController, NSSplitViewItem,
-    NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle,
-    NSTextField, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier,
-    NSToolbarItem, NSToolbarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier,
-    NSToolbarToggleSidebarItemIdentifier, NSView, NSViewController, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowTabbingMode, NSWindowToolbarStyle,
+    NSAccessibility, NSBezelStyle, NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControlSize,
+    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent, NSFont, NSFontWeightSemibold,
+    NSImage, NSLayoutAttribute, NSLayoutConstraintOrientation, NSMenu, NSMenuDelegate, NSModalResponseOK, NSSavePanel,
+    NSScrollView, NSSearchField, NSSearchFieldCell, NSSplitViewController, NSSplitViewItem, NSTableCellView,
+    NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSToolbar,
+    NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarItem, NSToolbarItemIdentifier,
+    NSToolbarSidebarTrackingSeparatorItemIdentifier, NSToolbarToggleSidebarItemIdentifier, NSView, NSViewController,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
-use objc2_foundation::{NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSSize, NSString, ns_string};
+use objc2_foundation::{
+    NSArray, NSIndexSet, NSInteger, NSNotification, NSObject, NSPoint, NSSize, NSString, ns_string,
+};
 
 use super::overview::Overview;
-use super::window::{self, State};
+use super::page::{Choice, Page};
+use super::tabs::{self, Look, Strip};
+use super::window::{self, Session, State};
 use super::{avatar, editor, keychain, new_window, on_main, ui};
 use crate::profile::{self, DesktopLogin, Profile};
 
-const ADD: &str = "add";
-const QUICK: &str = "quick";
+const OVERVIEW: &str = "overview";
+const TABS: &str = "tabs";
+
+/// The sidebar with only avatars. Wide enough for the window's three buttons.
+const RAIL: f64 = 80.0;
 
 thread_local! {
     static LIBRARY: OnceCell<Rc<Library>> = const { OnceCell::new() };
 }
 
+/// What's under the tabs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shown {
+    Overview,
+    Session(u32),
+    /// A connection without a tab, by its key.
+    Page(String),
+}
+
 pub struct Library {
     pub window: Retained<NSWindow>,
+    sidebar: Retained<NSSplitViewItem>,
     table: Retained<Table>,
-    quick: Retained<NSTextField>,
+    quick: Retained<NSSearchField>,
+    /// What the full sidebar has, and the one with only avatars.
+    wide: Vec<Retained<NSView>>,
+    narrow: Vec<Retained<NSView>>,
+    hint: Retained<NSView>,
+    chevron: Retained<NSButton>,
+    compact: Cell<bool>,
+    strip: Retained<Strip>,
+    overview_button: Retained<NSButton>,
+    stage: Retained<NSView>,
     overview: Rc<Overview>,
+    page: Page,
+    /// The sessions in tabs, in order.
+    tabs: RefCell<Vec<u32>>,
+    shown: RefCell<Shown>,
+    /// The sidebar's choice is following what's shown, not the user.
+    following: Cell<bool>,
     /// None of what uses it keeps it.
     _controller: Retained<Controller>,
     profiles: RefCell<Vec<Profile>>,
@@ -59,8 +93,7 @@ pub fn sessions_changed() {
         on_main(|| {
             if let Some(library) = existing() {
                 library.stale.set(false);
-                library.reload_table();
-                library.overview.reload();
+                library.refresh();
             }
         });
     }
@@ -79,6 +112,120 @@ pub fn fill_background_menu(menu: &NSMenu) {
     }
 }
 
+/// Whether a session's tab is the one chosen.
+pub fn shows(id: u32) -> bool {
+    existing().is_some_and(|l| *l.shown.borrow() == Shown::Session(id))
+}
+
+// The tabs' side of it.
+
+pub fn choose_tab(id: u32) {
+    if let Some(library) = existing().filter(|l| !shows(id) && l.tabs.borrow().contains(&id)) {
+        library.go(Shown::Session(id));
+    }
+}
+
+pub fn close_tab(id: u32) {
+    // After the click, which is in the tab.
+    on_main(move || {
+        if let Some(session) = window::find(id) {
+            session.close();
+        }
+    });
+}
+
+pub fn move_tab(id: u32, to: usize) {
+    let Some(library) = existing() else { return };
+    let moved = {
+        let mut tabs = library.tabs.borrow_mut();
+        match tabs.iter().position(|t| *t == id) {
+            Some(from) if from != to && to < tabs.len() => {
+                let tab = tabs.remove(from);
+                tabs.insert(to, tab);
+                true
+            }
+            _ => false,
+        }
+    };
+    if moved {
+        library.fill_tabs();
+    }
+}
+
+pub fn pull_out(id: u32, at: NSPoint) {
+    // After the drag, which is in the tab.
+    on_main(move || {
+        if let Some(session) = window::find(id).filter(|s| s.is_in_tab()) {
+            session.move_to_window(Some(at), false, true);
+        }
+    });
+}
+
+pub fn tab_menu(mtm: MainThreadMarker, id: u32) -> Option<Retained<NSMenu>> {
+    let session = window::find(id)?;
+    let menu = NSMenu::new(mtm);
+    let with = |run: fn(&Rc<Session>)| -> Option<Box<dyn Fn()>> {
+        Some(Box::new(move || {
+            if let Some(session) = window::find(id) {
+                run(&session);
+            }
+        }))
+    };
+    let line = || menu.addItem(&objc2_app_kit::NSMenuItem::separatorItem(mtm));
+    let can_type = session.is_connected() && session.has_desktop_login();
+    ui::menu_item(
+        &menu,
+        "Reconnect",
+        with(|s| {
+            s.show();
+            s.reconnect();
+        }),
+    );
+    let login = with(|s| s.type_desktop_login()).filter(|_| can_type);
+    ui::menu_item(&menu, "Type Desktop Login", login);
+    line();
+    ui::menu_item(
+        &menu,
+        "Move to New Window",
+        with(|s| s.move_to_window(None, false, true)),
+    );
+    ui::menu_item(
+        &menu,
+        "Show Log",
+        with(|s| {
+            window::show_log(&s.name());
+        }),
+    );
+    line();
+    ui::menu_item(&menu, "Close Tab", with(|s| s.close()));
+    Some(menu)
+}
+
+/// Remembers that the sidebar shows only avatars.
+fn compact_file() -> PathBuf {
+    profile::data_dir().join("compact-sidebar")
+}
+
+fn symbol(name: &str, says: &str) -> Option<Retained<NSImage>> {
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(&ui::text(name), Some(&ui::text(says)))
+}
+
+/// A button that's only a symbol.
+fn icon_button(mtm: MainThreadMarker, name: &str, says: &str, run: fn(&Rc<Library>)) -> Retained<NSButton> {
+    let button = ui::button(mtm, "", move || {
+        if let Some(library) = existing() {
+            run(&library);
+        }
+    });
+    button.setImage(symbol(name, says).as_deref());
+    button.setImagePosition(NSCellImagePosition::ImageOnly);
+    button.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+    button.setBordered(false);
+    button.setToolTip(Some(&ui::text(says)));
+    ui::size(&button, Some(24.0), Some(24.0));
+    button
+}
+
 /// The connection that a name or address means: a saved one, or a new one.
 pub fn find(name: &str) -> Profile {
     let same = |a: &str| a.eq_ignore_ascii_case(name);
@@ -93,9 +240,9 @@ impl Library {
             | NSWindowStyleMask::Miniaturizable
             | NSWindowStyleMask::Resizable
             | NSWindowStyleMask::FullSizeContentView;
-        let window = new_window(mtm, NSSize::new(980.0, 640.0), style);
+        let window = new_window(mtm, NSSize::new(1200.0, 780.0), style);
         window.setTitle(ns_string!("PlainRDP"));
-        window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         let controller = Controller::new(mtm);
 
         let table = Table::new(mtm);
@@ -108,7 +255,8 @@ impl Library {
             table.setDataSource(Some(ProtocolObject::from_ref(&*controller)));
             table.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
             table.setTarget(Some(&controller));
-            table.setDoubleAction(Some(sel!(connectRow:)));
+            // As in the Linux app, a click is enough.
+            table.setAction(Some(sel!(connectRow:)));
         }
         let menu = NSMenu::new(mtm);
         menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
@@ -120,40 +268,119 @@ impl Library {
         scroller.setAutohidesScrollers(true);
         scroller.setDocumentView(Some(&table));
 
-        let overview = Overview::new(mtm);
-        let split = NSSplitViewController::new(mtm);
-        let page = |view: &NSView| {
-            let page = NSViewController::new(mtm);
-            page.setView(view);
-            page
-        };
-        let sidebar = NSSplitViewItem::sidebarWithViewController(&page(&scroller));
-        sidebar.setMinimumThickness(200.0);
-        sidebar.setMaximumThickness(360.0);
-        split.addSplitViewItem(&sidebar);
-        let content = NSSplitViewItem::splitViewItemWithViewController(&page(&overview.view));
-        content.setMinimumThickness(320.0);
-        split.addSplitViewItem(&content);
-
-        let quick = NSTextField::textFieldWithString(ns_string!(""), mtm);
-        quick.setPlaceholderString(Some(ns_string!("Connect to a name or address")));
-        quick.setBezelStyle(objc2_app_kit::NSTextFieldBezelStyle::RoundedBezel);
-        ui::size(&quick, Some(260.0), None);
+        let quick = NSSearchField::new(mtm);
+        quick.setPlaceholderString(Some(ns_string!("Quick Connect")));
+        quick.setToolTip(Some(ns_string!("Type a computer’s name or address and press Return")));
+        quick.setControlSize(NSControlSize::Large);
+        // Only on Return, not while typing.
+        quick.setSendsWholeSearchString(true);
+        quick.setSendsSearchStringImmediately(false);
+        if let Some(cell) = quick.cell().and_then(|c| c.downcast::<NSSearchFieldCell>().ok())
+            && let Some(button) = cell.searchButtonCell()
+        {
+            button.setImage(symbol("desktopcomputer", "Computer").as_deref());
+        }
         ui::on_use(&quick, || {
             if let Some(library) = existing() {
                 library.quick_connect();
             }
         });
-        // Only on Return, not when it loses the focus.
-        if let Some(cell) = quick.cell() {
-            cell.setSendsActionOnEndEditing(false);
+
+        // -- The sidebar -------------------------------------------------------
+
+        let heading = ui::label(mtm, "Connections");
+        let font = unsafe { NSFont::systemFontOfSize_weight(NSFont::smallSystemFontSize(), NSFontWeightSemibold) };
+        heading.setFont(Some(&font));
+        heading.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        heading.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+        let add = icon_button(mtm, "plus", "New Connection", |l| l.new_connection());
+        let heading = ui::stack(mtm, false, 4.0, &[&heading, &add]);
+        let add_narrow = icon_button(mtm, "plus", "New Connection", |l| l.new_connection());
+        let add_narrow = ui::stack(mtm, true, 0.0, &[&add_narrow]);
+        add_narrow.setAlignment(NSLayoutAttribute::CenterX);
+        let hint = ui::note(mtm, "No saved connections yet. Click + to add one.", 180.0);
+        let chevron = icon_button(mtm, "chevron.left", "Show Only Avatars", |l| l.toggle_compact());
+        let footer = ui::stack(mtm, false, 0.0, &[&chevron]);
+
+        let column = ui::stack(mtm, true, 0.0, &[]);
+        let row = |view: &NSView, x: f64, y: f64| -> Retained<NSView> {
+            let row = NSView::new(mtm);
+            ui::fill(&row, view, (x, y));
+            column.addArrangedSubview(&row);
+            row.widthAnchor()
+                .constraintEqualToAnchor(&column.widthAnchor())
+                .setActive(true);
+            row
+        };
+        let quick_row = row(&quick, 10.0, 6.0);
+        let heading_row = row(&heading, 18.0, 4.0);
+        let add_row = row(&add_narrow, 0.0, 4.0);
+        let hint = row(&hint, 18.0, 6.0);
+        row(&scroller, 0.0, 0.0);
+        row(&footer, 10.0, 6.0);
+        let side = NSView::new(mtm);
+        below_the_title_bar(&side, &column);
+
+        // -- The rest ----------------------------------------------------------
+
+        let overview = Overview::new(mtm);
+        let page = Page::new(mtm);
+        let stage = NSView::new(mtm);
+        ui::fill(&stage, &overview.view, (0.0, 0.0));
+        ui::fill(&stage, page.view(), (0.0, 0.0));
+        page.hide();
+        let content = NSView::new(mtm);
+        below_the_title_bar(&content, &stage);
+
+        let strip = Strip::new(mtm);
+        ui::size(&strip, None, Some(tabs::HEIGHT));
+        for constraint in [
+            strip.widthAnchor().constraintGreaterThanOrEqualToConstant(120.0),
+            strip.widthAnchor().constraintLessThanOrEqualToConstant(10000.0),
+        ] {
+            constraint.setActive(true);
         }
+        strip.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+        let overview_button = ui::button(mtm, "", || {
+            if let Some(library) = existing() {
+                library.go(Shown::Overview);
+            }
+        });
+        overview_button.setImage(symbol("square.grid.2x2.fill", "Overview").as_deref());
+        overview_button.setImagePosition(NSCellImagePosition::ImageOnly);
+        overview_button.setButtonType(NSButtonType::PushOnPushOff);
+        overview_button.setBezelStyle(NSBezelStyle::Toolbar);
+
+        let split = NSSplitViewController::new(mtm);
+        let controller_of = |view: &NSView| {
+            let page = NSViewController::new(mtm);
+            page.setView(view);
+            page
+        };
+        let sidebar = NSSplitViewItem::sidebarWithViewController(&controller_of(&side));
+        split.addSplitViewItem(&sidebar);
+        let content = NSSplitViewItem::splitViewItemWithViewController(&controller_of(&content));
+        content.setMinimumThickness(320.0);
+        split.addSplitViewItem(&content);
 
         let this = Rc::new(Self {
             window,
+            sidebar,
             table,
             quick,
+            wide: vec![quick_row, heading_row],
+            narrow: vec![add_row],
+            hint,
+            chevron,
+            compact: Cell::new(compact_file().exists()),
+            strip,
+            overview_button,
+            stage,
             overview,
+            page,
+            tabs: RefCell::default(),
+            shown: RefCell::new(Shown::Overview),
+            following: Cell::new(false),
             _controller: controller.clone(),
             profiles: RefCell::new(profile::load_all()),
             stale: Cell::new(false),
@@ -162,18 +389,19 @@ impl Library {
 
         let window = &this.window;
         window.setContentViewController(Some(&split));
-        window.setContentSize(NSSize::new(980.0, 640.0));
-        window.setContentMinSize(NSSize::new(560.0, 320.0));
-        let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("library"));
+        window.setContentSize(NSSize::new(1200.0, 780.0));
+        window.setContentMinSize(NSSize::new(560.0, 360.0));
+        let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("main"));
         toolbar.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
         toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
+        toolbar.setAllowsUserCustomization(false);
         window.setToolbar(Some(&toolbar));
         window.setToolbarStyle(NSWindowToolbarStyle::Unified);
         window.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
         window.center();
-        window.setFrameAutosaveName(ns_string!("library"));
-        this.table.reloadData();
-        this.overview.reload();
+        window.setFrameAutosaveName(ns_string!("main"));
+        this.size_sidebar();
+        this.refresh();
         this
     }
 
@@ -182,9 +410,293 @@ impl Library {
         sessions_changed();
     }
 
+    pub fn show_overview(&self) {
+        self.go(Shown::Overview);
+        self.show();
+    }
+
     pub fn focus_quick_connect(&self) {
         self.show();
+        self.sidebar.setCollapsed(false);
+        if self.compact.get() {
+            self.toggle_compact();
+        }
         self.window.makeFirstResponder(Some(&self.quick));
+    }
+
+    // -- The sidebar's two widths ----------------------------------------------
+
+    pub fn is_compact(&self) -> bool {
+        self.compact.get()
+    }
+
+    pub fn toggle_compact(&self) {
+        let compact = !self.compact.get();
+        self.compact.set(compact);
+        let file = compact_file();
+        let saved = if compact {
+            std::fs::create_dir_all(profile::data_dir()).and_then(|()| std::fs::write(&file, ""))
+        } else {
+            std::fs::remove_file(&file)
+        };
+        if let Err(e) = saved {
+            eprintln!("plainrdp: couldn't remember the sidebar's width: {e}");
+        }
+        self.size_sidebar();
+        self.refresh();
+    }
+
+    fn size_sidebar(&self) {
+        let compact = self.compact.get();
+        // In an order that never has the least above the most.
+        if compact {
+            self.sidebar.setMinimumThickness(RAIL);
+            self.sidebar.setMaximumThickness(RAIL);
+        } else {
+            self.sidebar.setMaximumThickness(320.0);
+            self.sidebar.setMinimumThickness(220.0);
+        }
+        for view in &self.wide {
+            view.setHidden(compact);
+        }
+        for view in &self.narrow {
+            view.setHidden(!compact);
+        }
+        let (name, says) = if compact {
+            ("chevron.right", "Show Full Sidebar")
+        } else {
+            ("chevron.left", "Show Only Avatars")
+        };
+        self.chevron.setImage(symbol(name, says).as_deref());
+        self.chevron.setToolTip(Some(&ui::text(says)));
+    }
+
+    // -- What's shown ------------------------------------------------------------
+
+    pub fn add_tab(&self, session: &Session, at: usize) {
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let at = at.min(tabs.len());
+            tabs.insert(at, session.id);
+        }
+        session.pane().setHidden(true);
+        ui::fill(&self.stage, session.pane(), (0.0, 0.0));
+        self.fill_tabs();
+    }
+
+    /// Shows the next one instead, if it was the one shown.
+    pub fn remove_tab(&self, id: u32) {
+        let (at, next) = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(at) = tabs.iter().position(|t| *t == id) else {
+                return;
+            };
+            tabs.remove(at);
+            (at, tabs.get(at).or(tabs.last()).copied())
+        };
+        let _ = at;
+        if shows(id) {
+            self.go(next.map_or(Shown::Overview, Shown::Session));
+        }
+        self.fill_tabs();
+    }
+
+    pub fn has_tabs(&self) -> bool {
+        !self.tabs.borrow().is_empty()
+    }
+
+    /// To the next tab, or with -1 the one before. The Overview is the first.
+    pub fn step(&self, by: isize) {
+        let mut places = vec![Shown::Overview];
+        places.extend(self.tabs.borrow().iter().copied().map(Shown::Session));
+        let shown = self.shown.borrow().clone();
+        let at = places.iter().position(|p| *p == shown).unwrap_or(0) as isize;
+        let to = (at + by).rem_euclid(places.len() as isize);
+        self.window.makeKeyAndOrderFront(None);
+        self.go(places.swap_remove(to as usize));
+    }
+
+    /// Closes the tab chosen, or without one the window.
+    pub fn close_shown(&self) {
+        let shown = self.shown.borrow().clone();
+        match shown {
+            Shown::Session(id) => {
+                if let Some(session) = window::find(id) {
+                    session.close();
+                }
+            }
+            Shown::Page(_) => self.go(Shown::Overview),
+            Shown::Overview => self.window.performClose(None),
+        }
+    }
+
+    fn go(&self, to: Shown) {
+        let from = self.shown.replace(to.clone());
+        for id in self.tabs.borrow().iter() {
+            if let Some(session) = window::find(*id) {
+                session.pane().setHidden(to != Shown::Session(*id));
+            }
+        }
+        self.overview.view.setHidden(to != Shown::Overview);
+        self.fill_page();
+        self.fill_tabs();
+        self.follow();
+        match &to {
+            Shown::Session(id) => {
+                if let Some(session) = window::find(*id) {
+                    session.came_up();
+                }
+            }
+            Shown::Overview => {
+                self.overview.reload();
+                self.window.makeFirstResponder(None);
+            }
+            Shown::Page(_) => {}
+        }
+        if from != to {
+            window::front_changed();
+        }
+    }
+
+    /// The page of a connection that has no tab.
+    fn fill_page(&self) {
+        let shown = self.shown.borrow().clone();
+        let Shown::Page(key) = shown else {
+            return self.page.hide();
+        };
+        let found = self.profiles.borrow().iter().find(|p| p.key() == key).cloned();
+        let Some(p) = found else {
+            return self.go(Shown::Overview);
+        };
+        let with = |p: &Profile, run: fn(&Rc<Library>, Profile)| -> Box<dyn Fn()> {
+            let p = p.clone();
+            Box::new(move || {
+                if let Some(library) = existing() {
+                    run(&library, p.clone());
+                }
+            })
+        };
+        let face = avatar::of(&p, 72.0);
+        // It's in a window of its own.
+        if let Some(session) = window::of(&key) {
+            let choices: Vec<Choice> = vec![
+                (
+                    "Show Window",
+                    with(&p, |_, p| {
+                        if let Some(session) = window::of(&p.key()) {
+                            session.show();
+                        }
+                    }),
+                ),
+                (
+                    "Move to Tab",
+                    with(&p, |_, p| {
+                        if let Some(session) = window::of(&p.key()) {
+                            session.move_to_tab();
+                        }
+                    }),
+                ),
+            ];
+            let title = format!("{} Is in Its Own Window", session.name());
+            return self.page.show(&face, &title, &p.host_line(), false, choices);
+        }
+        let choices: Vec<Choice> = vec![
+            ("Connect", with(&p, |l, p| window::open(l.window.mtm(), &p))),
+            ("Edit Connection…", with(&p, Library::edit)),
+        ];
+        self.page.show(&face, &p.name, &p.host_line(), false, choices);
+    }
+
+    fn fill_tabs(&self) {
+        let shown = self.shown.borrow().clone();
+        let looks = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|id| window::find(*id))
+            .map(|session| {
+                let p = session.profile();
+                Look {
+                    id: session.id,
+                    tip: format!("{} — {}", p.name, p.host),
+                    color: avatar::color(p.color_name()),
+                    name: p.name,
+                }
+            })
+            .collect();
+        let chosen = match shown {
+            Shown::Session(id) => Some(id),
+            _ => None,
+        };
+        self.strip.fill(looks, chosen);
+        self.overview_button.setState(if shown == Shown::Overview {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        // The window has no room for it, but Mission Control and menus show it.
+        let name = match &shown {
+            Shown::Session(id) => window::find(*id).map(|s| s.name()),
+            Shown::Page(key) => self
+                .profiles
+                .borrow()
+                .iter()
+                .find(|p| p.key() == *key)
+                .map(|p| p.name.clone()),
+            Shown::Overview => None,
+        };
+        self.window.setTitle(&ui::text(name.as_deref().unwrap_or("PlainRDP")));
+    }
+
+    /// The sidebar's choice is what's shown.
+    fn follow(&self) {
+        let key = match &*self.shown.borrow() {
+            Shown::Session(id) => window::find(*id).map(|s| s.profile().key()),
+            Shown::Page(key) => Some(key.clone()),
+            Shown::Overview => None,
+        };
+        let row = key.and_then(|key| self.profiles.borrow().iter().position(|p| p.key() == key));
+        self.following.set(true);
+        match row {
+            Some(row) => {
+                let rows = NSIndexSet::indexSetWithIndex(row);
+                self.table.selectRowIndexes_byExtendingSelection(&rows, false);
+                self.table.scrollRowToVisible(row as isize);
+            }
+            None => unsafe { self.table.deselectAll(None) },
+        }
+        self.following.set(false);
+    }
+
+    /// The user went to another connection in the sidebar.
+    fn chosen(&self) {
+        if self.following.get() {
+            return;
+        }
+        let Some(p) = self.selected() else { return };
+        match window::of(&p.key()) {
+            Some(session) if session.is_in_tab() => {
+                let id = session.id;
+                self.go(Shown::Session(id));
+                // The arrow keys go on in the sidebar; a click ends in the desktop.
+                self.window.makeFirstResponder(Some(&self.table));
+            }
+            _ => self.go(Shown::Page(p.key())),
+        }
+    }
+
+    /// Shows how everything is now.
+    fn refresh(&self) {
+        self.following.set(true);
+        self.table.reloadData();
+        self.following.set(false);
+        let none = self.profiles.borrow().is_empty();
+        self.hint.setHidden(!none || self.compact.get());
+        self.overview.set_no_connections(none);
+        self.fill_page();
+        self.fill_tabs();
+        self.follow();
+        self.overview.reload();
     }
 
     fn quick_connect(&self) {
@@ -195,31 +707,15 @@ impl Library {
         }
     }
 
-    /// Reads the connections again, keeping the one selected.
+    /// Reads the connections again, and shows the page of one if it's given.
     fn reload(&self, select: Option<&str>) {
-        let selected = select.map(str::to_string).or_else(|| self.selected().map(|p| p.id));
         *self.profiles.borrow_mut() = profile::load_all();
-        self.table.reloadData();
-        let row = self
-            .profiles
-            .borrow()
-            .iter()
-            .position(|p| Some(&p.id) == selected.as_ref());
-        if let Some(row) = row {
-            let rows = NSIndexSet::indexSetWithIndex(row);
-            self.table.selectRowIndexes_byExtendingSelection(&rows, false);
-            self.table.scrollRowToVisible(row as isize);
+        let in_tab = |id: &str| window::of(id).is_some_and(|s| s.is_in_tab());
+        let page = select.filter(|id| !matches!(*self.shown.borrow(), Shown::Session(_)) && !in_tab(id));
+        if let Some(id) = page {
+            self.go(Shown::Page(id.to_string()));
         }
-        self.overview.reload();
-    }
-
-    fn reload_table(&self) {
-        let row = self.table.selectedRow();
-        self.table.reloadData();
-        if row >= 0 {
-            let rows = NSIndexSet::indexSetWithIndex(row as usize);
-            self.table.selectRowIndexes_byExtendingSelection(&rows, false);
-        }
+        self.refresh();
     }
 
     fn at(&self, row: NSInteger) -> Option<Profile> {
@@ -242,40 +738,63 @@ impl Library {
     }
 
     fn row(&self, mtm: MainThreadMarker, p: &Profile) -> Retained<NSView> {
-        let face = ui::image_view(mtm, &avatar::of(p, 28.0), 28.0);
-        let name = ui::label(mtm, &p.name);
-        let host = ui::label(mtm, &p.host);
-        host.setFont(Some(&NSFont::systemFontOfSize(NSFont::smallSystemFontSize())));
-        host.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let words = if p.name == p.host {
-            ui::stack(mtm, true, 1.0, &[&name])
-        } else {
-            ui::stack(mtm, true, 1.0, &[&name, &host])
-        };
-        let color = window::of(&p.key()).map(|s| match s.state() {
-            State::Connected => (NSColor::systemGreenColor(), "Connected"),
-            State::Connecting => (NSColor::systemYellowColor(), "Connecting"),
-            State::Ended(_) => (NSColor::systemRedColor(), "Disconnected"),
-        });
-        let mut views: Vec<&NSView> = vec![&face, &words];
-        let dot = color.map(|(color, state)| {
+        let state = window::of(&p.key()).map(|s| s.state());
+        let dot = state.as_ref().map(|state| {
+            let (color, says) = match state {
+                State::Connected => (NSColor::systemGreenColor(), "Connected"),
+                State::Connecting => (NSColor::systemYellowColor(), "Connecting"),
+                State::Ended(why) => (NSColor::systemRedColor(), why.as_str()),
+            };
             let dot = ui::image_view(mtm, &avatar::dot(&color, 8.0), 8.0);
-            dot.setToolTip(Some(&ui::text(state)));
+            dot.setToolTip(Some(&ui::text(says)));
             dot
         });
+        let cell = NSTableCellView::new(mtm);
+        if self.compact.get() {
+            let face = ui::image_view(mtm, &avatar::of(p, 34.0), 34.0);
+            cell.addSubview(&face);
+            face.centerXAnchor()
+                .constraintEqualToAnchor(&cell.centerXAnchor())
+                .setActive(true);
+            face.centerYAnchor()
+                .constraintEqualToAnchor(&cell.centerYAnchor())
+                .setActive(true);
+            if let Some(dot) = &dot {
+                cell.addSubview(dot);
+                dot.trailingAnchor()
+                    .constraintEqualToAnchor(&face.trailingAnchor())
+                    .setActive(true);
+                dot.bottomAnchor()
+                    .constraintEqualToAnchor(&face.bottomAnchor())
+                    .setActive(true);
+            }
+            cell.setToolTip(Some(&ui::text(&format!("{} — {}", p.name, p.host))));
+            return cell.into_super();
+        }
+        let face = ui::image_view(mtm, &avatar::of(p, 30.0), 30.0);
+        let name = ui::label(mtm, &p.name);
+        let detail = ui::label(
+            mtm,
+            &match state {
+                Some(State::Ended(why)) => why,
+                _ => p.host_line(),
+            },
+        );
+        detail.setFont(Some(&NSFont::systemFontOfSize(NSFont::smallSystemFontSize())));
+        detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let words = ui::stack(mtm, true, 1.0, &[&name, &detail]);
+        let mut views: Vec<&NSView> = vec![&face, &words];
         if let Some(dot) = &dot {
             views.push(dot);
         }
-        let stack = ui::stack(mtm, false, 9.0, &views);
+        let stack = ui::stack(mtm, false, 10.0, &views);
         // The words take the room there is, which puts the dot at the end.
-        words.setContentHuggingPriority_forOrientation(1.0, objc2_app_kit::NSLayoutConstraintOrientation::Horizontal);
-        for label in [&name, &host] {
-            label.setContentCompressionResistancePriority_forOrientation(
-                1.0,
-                objc2_app_kit::NSLayoutConstraintOrientation::Horizontal,
-            );
+        words.setHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+        for label in [&name, &detail] {
+            label.setContentHuggingPriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
+            label
+                .setContentCompressionResistancePriority_forOrientation(1.0, NSLayoutConstraintOrientation::Horizontal);
         }
-        let cell = NSTableCellView::new(mtm);
         ui::fill(&cell, &stack, (2.0, 0.0));
         cell.into_super()
     }
@@ -321,7 +840,43 @@ impl Library {
         }
     }
 
+    /// Whether the window can close at once. If not, it asks, and closes after.
+    fn may_close(&self) -> bool {
+        let sessions: Vec<_> = window::all().into_iter().filter(|s| s.is_in_tab()).collect();
+        let open = sessions.iter().filter(|s| s.is_connected()).count();
+        let ids: Vec<u32> = sessions.iter().map(|s| s.id).collect();
+        let close_all = move || {
+            for session in ids.iter().filter_map(|id| window::find(*id)) {
+                session.close();
+            }
+        };
+        if open == 0 {
+            close_all();
+            return true;
+        }
+        let text = match open {
+            1 => "This disconnects a session. Its apps usually keep running on the computer.".to_string(),
+            n => format!("This disconnects {n} sessions. Their apps usually keep running on the computers."),
+        };
+        ui::confirm(&self.window, "Close the Window?", &text, "Close", move || {
+            close_all();
+            // The sheet that asked is still going away.
+            on_main(|| {
+                if let Some(library) = existing() {
+                    library.window.close();
+                }
+            });
+        });
+        false
+    }
+
     // -- Changing connections --------------------------------------------------
+
+    /// Edits a session's connection, from its page.
+    pub fn edit_from(self: &Rc<Self>, p: Profile) {
+        self.show();
+        self.edit(p);
+    }
 
     pub fn new_connection(self: &Rc<Self>) {
         self.show();
@@ -554,6 +1109,13 @@ define_class!(
             self.row_view(row)
         }
 
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn selection_did_change(&self, _: &NSNotification) {
+            if let Some(library) = self.ivars().get() {
+                library.chosen();
+            }
+        }
+
         /// Type a name to go to it.
         #[unsafe(method_id(tableView:typeSelectStringForTableColumn:row:))]
         fn type_select(&self, _: &NSTableView, _: Option<&NSTableColumn>, row: NSInteger) -> Option<Retained<NSString>> {
@@ -594,6 +1156,30 @@ define_class!(
         fn did_change_occlusion_state(&self, _: &NSNotification) {
             sessions_changed();
         }
+
+        /// Ending sessions takes more than a slip of the finger.
+        #[unsafe(method(windowShouldClose:))]
+        fn should_close(&self, _: &NSWindow) -> bool {
+            self.ivars().get().is_none_or(|l| l.may_close())
+        }
+
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn did_become_key(&self, _: &NSNotification) {
+            window::front_changed();
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn did_resign_key(&self, _: &NSNotification) {
+            window::front_left();
+        }
+
+        /// It's on another display.
+        #[unsafe(method(windowDidChangeBackingProperties:))]
+        fn did_change_backing_properties(&self, _: &NSNotification) {
+            for session in window::all() {
+                session.resized();
+            }
+        }
     }
 
     impl Controller {
@@ -623,44 +1209,48 @@ impl Controller {
     }
 
     fn make_item(&self, id: &NSToolbarItemIdentifier) -> Option<Retained<NSToolbarItem>> {
+        let library = self.ivars().get()?;
         let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(self.mtm()), id);
-        match id.to_string().as_str() {
-            ADD => {
-                let plus = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                    ns_string!("plus"),
-                    Some(ns_string!("New Connection")),
-                )?;
-                let button =
-                    unsafe { objc2_app_kit::NSButton::buttonWithImage_target_action(&plus, None, None, self.mtm()) };
-                button.setBezelStyle(NSBezelStyle::Toolbar);
-                ui::on_use(&button, || {
-                    if let Some(library) = existing() {
-                        library.new_connection();
-                    }
-                });
-                item.setView(Some(&button));
-                item.setLabel(ns_string!("New Connection"));
-                item.setToolTip(Some(ns_string!("New connection")));
-            }
-            QUICK => {
-                item.setView(Some(&self.ivars().get()?.quick));
-                item.setLabel(ns_string!("Connect"));
-            }
+        let (view, name): (&NSView, &str) = match id.to_string().as_str() {
+            OVERVIEW => (&library.overview_button, "Overview"),
+            TABS => (&library.strip, "Tabs"),
             _ => return None,
+        };
+        item.setView(Some(view));
+        item.setLabel(&ui::text(name));
+        if id.to_string() == OVERVIEW {
+            item.setToolTip(Some(&ui::text(name)));
         }
         Some(item)
+    }
+}
+
+/// Fills a pane of the window, but for what's under the title bar.
+fn below_the_title_bar(outer: &NSView, inner: &NSView) {
+    inner.setTranslatesAutoresizingMaskIntoConstraints(false);
+    outer.addSubview(inner);
+    let safe = outer.safeAreaLayoutGuide();
+    for constraint in [
+        inner.leadingAnchor().constraintEqualToAnchor(&safe.leadingAnchor()),
+        inner.trailingAnchor().constraintEqualToAnchor(&safe.trailingAnchor()),
+    ] {
+        constraint.setActive(true);
+    }
+    for constraint in [
+        inner.topAnchor().constraintEqualToAnchor(&safe.topAnchor()),
+        inner.bottomAnchor().constraintEqualToAnchor(&safe.bottomAnchor()),
+    ] {
+        constraint.setActive(true);
     }
 }
 
 fn toolbar_items() -> Retained<NSArray<NSToolbarItemIdentifier>> {
     unsafe {
         NSArray::from_slice(&[
-            NSToolbarToggleSidebarItemIdentifier,
-            NSToolbarFlexibleSpaceItemIdentifier,
-            ns_string!(ADD),
             NSToolbarSidebarTrackingSeparatorItemIdentifier,
-            NSToolbarFlexibleSpaceItemIdentifier,
-            ns_string!(QUICK),
+            NSToolbarToggleSidebarItemIdentifier,
+            ns_string!(OVERVIEW),
+            ns_string!(TABS),
         ])
     }
 }

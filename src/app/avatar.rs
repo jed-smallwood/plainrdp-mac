@@ -17,19 +17,29 @@ use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize};
 use super::{rect, ui};
 use crate::profile::{self, Profile};
 
-pub fn color(rgb: (f64, f64, f64)) -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(rgb.0, rgb.1, rgb.2, 1.0)
+/// The Mac's own colours, which it makes a little different in light and dark.
+pub fn color(name: &str) -> Retained<NSColor> {
+    match name {
+        "blue" => NSColor::systemBlueColor(),
+        "purple" => NSColor::systemPurpleColor(),
+        "pink" => NSColor::systemPinkColor(),
+        "red" => NSColor::systemRedColor(),
+        "orange" => NSColor::systemOrangeColor(),
+        "green" => NSColor::systemGreenColor(),
+        "teal" => NSColor::systemTealColor(),
+        _ => NSColor::systemGrayColor(),
+    }
 }
 
 pub fn of(p: &Profile, side: f64) -> Retained<NSImage> {
     let picture = p.avatar_path().and_then(|path| ui::open_image(&path));
-    draw(p.initials(), p.palette_entry().1, picture, side)
+    draw(p.initials(), p.color_name(), picture, side)
 }
 
 /// `picture` wins over the initials.
 pub fn draw(
     initials: String,
-    rgb: (f64, f64, f64),
+    color_name: &'static str,
     picture: Option<Retained<NSImage>>,
     side: f64,
 ) -> Retained<NSImage> {
@@ -40,7 +50,7 @@ pub fn draw(
             draw_cropped(picture, area);
             return Bool::YES;
         }
-        color(rgb).setFill();
+        color(color_name).setFill();
         circle.fill();
         let share = if initials.chars().count() > 2 { 0.34 } else { 0.42 };
         let font = unsafe { NSFont::systemFontOfSize_weight(area.size.height * share, NSFontWeightSemibold) };
@@ -71,6 +81,26 @@ pub fn dot(color: &NSColor, side: f64) -> Retained<NSImage> {
     let paint = RcBlock::new(move |area: NSRect| {
         color.setFill();
         NSBezierPath::bezierPathWithOvalInRect(area).fill();
+        Bool::YES
+    });
+    NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(side, side), false, &paint)
+}
+
+/// A colour to choose, with a ring around the chosen one.
+pub fn swatch(name: &'static str, chosen: bool, side: f64) -> Retained<NSImage> {
+    let paint = RcBlock::new(move |area: NSRect| {
+        let inset = |by: f64| {
+            let side = area.size.width - 2.0 * by;
+            NSBezierPath::bezierPathWithOvalInRect(rect(area.origin.x + by, area.origin.y + by, side, side))
+        };
+        color(name).setFill();
+        inset(4.0).fill();
+        if chosen {
+            NSColor::controlAccentColor().setStroke();
+            let ring = inset(1.0);
+            ring.setLineWidth(2.0);
+            ring.stroke();
+        }
         Bool::YES
     });
     NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(side, side), false, &paint)

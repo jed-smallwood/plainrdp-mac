@@ -95,6 +95,24 @@ press 'keystroke "127.0.0.1:1"'
 press 'key code 36'
 sleep 2
 shot tabs
+# windows NUMBER: how many there should be.
+windows() {
+    local count
+    count=$(osascript -e 'tell application "System Events" to count windows of process "plainrdp"') || return 0
+    [ "$count" = "$1" ] && return
+    echo "FAILED: there are $count windows, not $1" >&2
+    shot failed
+    exit 1
+}
+windows 1
+menu Window "Show Previous Tab"
+menu Session "Move to New Window"
+shot own-window
+windows 2
+# Closing it puts the session back in a tab.
+menu File "Close Tab"
+windows 1
+shot back-in-a-tab
 menu Window Overview
 shot overview-two
 menu File "New Connection…"
@@ -108,5 +126,25 @@ press 'keystroke "Shares Keys"'
 press 'key code 36'
 sleep 3
 shot keys
+pgrep -f "$app" >/dev/null
+pkill -f "$app"
+sleep 1
+
+# In the dark, with a picture, and only avatars in the sidebar.
+osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' || true
+picture=$(find "/System/Library/Desktop Pictures" -maxdepth 1 -name "*.heic" | sort | head -1)
+[ -z "$picture" ] || sips -s format jpeg -Z 1600 "$picture" --out "$PLAINRDP_DATA_DIR/overview-background.jpg" >/dev/null
+open -n build/PlainRDP.app --env PLAINRDP_DATA_DIR="$PLAINRDP_DATA_DIR" --args "Build Server"
+sleep 5
+shot dark-error
+press 'keystroke "l" using command down'
+press 'keystroke "Test Computer"'
+press 'key code 36'
+sleep 3
+shot dark-session
+menu Window Overview
+shot dark-overview
+menu View "Show Only Avatars"
+shot dark-avatars
 pgrep -f "$app" >/dev/null
 echo "the app works"
