@@ -225,6 +225,8 @@ said() {
     exit 1
 }
 mark() { said_before=$(wc -l <"$dir/server.log"); }
+# The desktop's top left is that of the two together, and macOS chooses the sides.
+left=$((x1 < x2 ? x1 : x2)) top=$((y1 < y2 ? y1 : y2))
 two="$w1"x"[0-9]+\\+0\\+0@[0-9]+\\* $w2"x
 
 mark
@@ -236,14 +238,14 @@ both everywhere
 mark
 click() { drag "$1" "$2" "$1" "$2"; }
 click $((x1 + 300)) $((y1 + 300))
-said "button 9000 300 300"
+said "button 9000 $((x1 - left + 300)) $((y1 - top + 300))"
 click $((x2 + 200)) $((y2 + 300))
-said "button 9000 $((w1 + 200)) "
+said "button 9000 $((x2 - left + 200)) $((y2 - top + 300))"
 press 'keystroke "a"'
 said "key down 1e"
 both everywhere-clicked
 drag $((x2 + 300)) $((y2 + 300)) $((x1 + 400)) $((y1 + 400))
-said "button 1000 400 400"
+said "button 1000 $((x1 - left + 400)) $((y1 - top + 400))"
 # Out of it, by the other display's window, and in again from the tab.
 mark
 press 'keystroke "f" using {command down, control down}'
