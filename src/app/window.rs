@@ -516,10 +516,8 @@ impl Session {
                 with(|s| library::get(s.pane.mtm()).edit_from(s.profile())),
             ));
         }
-        choices.push((
-            if self.is_in_tab() { "Close Tab" } else { "Close Window" },
-            with(Session::close),
-        ));
+        // It can move between a tab and a window.
+        choices.push(("Close", with(Session::close)));
         self.page
             .show(&avatar::of(&p, 72.0), ending.title, &ending.message, false, choices);
     }

@@ -141,10 +141,18 @@ function run(args) {
     post($.kCGEventLeftMouseUp, toX, toY);
 }
 JS
-drag 476 50 807 50
+# Where the two tabs are, which depends on the screen.
+read -r left top width < <(osascript -e 'tell application "System Events" to tell window 1 of process "plainrdp"
+    set {x, y} to position
+    set {w, h} to size
+    return (x as text) & " " & y & " " & w
+end tell') || true
+tabs=$((left + 313)) room=$((width - 364)) row=$((top + 25))
+first=$((tabs + room / 4)) second=$((tabs + room * 3 / 4))
+drag $first $row $second $row
 shot dragged-along
 windows 1
-drag 476 50 600 300
+drag $second $row $second $((row + 250))
 shot dragged-out
 windows 2
 menu File "Close Tab"
