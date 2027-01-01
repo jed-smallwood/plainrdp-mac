@@ -255,13 +255,14 @@ both everywhere-left
 mark
 menu View "Use All Displays"
 said "layout $two"
-sleep 2
+sleep 8
 both everywhere-again
 # The second display goes, and the session stays.
 mark
 kill "$second"
 second=
-said "layout $w1"'x[0-9]+\+0\+0@[0-9]+\*$'
+# The first may change size too: GitHub's does.
+said 'layout [0-9]+x[0-9]+\+0\+0@[0-9]+\*$'
 sleep 3
 shot everywhere-one-gone
 pgrep -f "$app" >/dev/null
