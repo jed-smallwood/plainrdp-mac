@@ -54,7 +54,7 @@ PlainRDP needs macOS 14 or newer.
    which that is, choose Apple menu › About This Mac.
    - **AppleSilicon** if it says Chip: Apple M1 or later
    - **Intel** if it says Processor: Intel
-2. Open the zip, and drag PlainRDP to your Applications folder.
+2. Open it, and drag PlainRDP onto the Applications folder beside it.
 3. The first time you open it, macOS says it can't check the app, because it isn't
    notarized by Apple. Go to System Settings › Privacy & Security and click **Open
    Anyway**. On a Mac that your employer manages, ask them first.
@@ -127,6 +127,7 @@ git clone https://github.com/jed-smallwood/plainrdp-mac.git
 cd plainrdp-mac
 native/build-deps.sh   # FreeRDP and OpenSSL, once; takes a few minutes
 packaging/bundle.sh    # makes build/PlainRDP.app
+packaging/dmg.sh       # puts it in build/PlainRDP.dmg, if you want one
 ```
 
 [DESIGN.md](DESIGN.md) explains how it's put together and why.
