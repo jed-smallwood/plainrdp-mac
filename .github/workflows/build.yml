@@ -71,7 +71,8 @@ jobs:
         run: |
           packaging/bundle.sh
           build/PlainRDP.app/Contents/MacOS/plainrdp --version
-          ditto -c -k --keepParent build/PlainRDP.app PlainRDP.zip
+          packaging/dmg.sh
+          mv build/PlainRDP.dmg .
       # Connects to a pretend computer, and keeps pictures of what it looks like.
       - name: Use the app
         run: tests/app.sh shots
@@ -81,7 +82,7 @@ jobs:
         with:
           name: PlainRDP-${{ matrix.os }}
           path: |
-            PlainRDP.zip
+            PlainRDP.dmg
             shots
           if-no-files-found: ignore
 
@@ -105,8 +106,8 @@ jobs:
           path: built
       - name: Make the release
         run: |
-          mv built/PlainRDP-macos-15/PlainRDP.zip "PlainRDP-${TAG#v}-AppleSilicon.zip"
-          mv built/PlainRDP-macos-15-intel/PlainRDP.zip "PlainRDP-${TAG#v}-Intel.zip"
-          sha256sum PlainRDP-*.zip | tee SHA256SUMS
+          mv built/PlainRDP-macos-15/PlainRDP.dmg "PlainRDP-${TAG#v}-AppleSilicon.dmg"
+          mv built/PlainRDP-macos-15-intel/PlainRDP.dmg "PlainRDP-${TAG#v}-Intel.dmg"
+          sha256sum PlainRDP-*.dmg | tee SHA256SUMS
           gh release create "$TAG" --verify-tag --draft --prerelease --generate-notes \
-            --title "PlainRDP ${TAG#v}" PlainRDP-*.zip SHA256SUMS
+            --title "PlainRDP ${TAG#v}" PlainRDP-*.dmg SHA256SUMS
