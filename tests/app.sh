@@ -113,6 +113,42 @@ windows 2
 menu File "Close Tab"
 windows 1
 shot back-in-a-tab
+# Full screen is a window of its own, and the tab comes back after it.
+press 'keystroke "f" using {command down, control down}'
+sleep 3
+shot full-screen
+press 'keystroke "f" using {command down, control down}'
+sleep 3
+windows 1
+shot after-full-screen
+# drag X Y TO-X TO-Y
+drag() {
+    osascript -l JavaScript "$dir/drag.js" "$@" || echo "couldn't drag"
+    sleep 2
+}
+cat >"$dir/drag.js" <<'JS'
+ObjC.import("CoreGraphics");
+function run(args) {
+    const [x, y, toX, toY] = args.map(Number);
+    const post = (kind, x, y) => {
+        $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), kind, $.CGPointMake(x, y), 0));
+        delay(0.05);
+    };
+    post($.kCGEventMouseMoved, x, y);
+    post($.kCGEventLeftMouseDown, x, y);
+    for (let i = 1; i <= 20; i++)
+        post($.kCGEventLeftMouseDragged, x + ((toX - x) * i) / 20, y + ((toY - y) * i) / 20);
+    post($.kCGEventLeftMouseUp, toX, toY);
+}
+JS
+drag 476 50 807 50
+shot dragged-along
+windows 1
+drag 476 50 600 300
+shot dragged-out
+windows 2
+menu File "Close Tab"
+windows 1
 menu Window Overview
 shot overview-two
 menu File "New Connection…"

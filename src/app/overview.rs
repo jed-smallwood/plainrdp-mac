@@ -11,13 +11,12 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityButtonRole, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSBezelStyle, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
-    NSControlStateValueOn, NSEvent, NSFont, NSImage, NSMenu, NSScrollView, NSTextField, NSTitlePosition, NSView,
-    NSWindow, NSWindowOcclusionState,
+    NSAccessibility, NSAccessibilityButtonRole, NSAppearance, NSAppearanceCustomization, NSBezelStyle, NSBox,
+    NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOn, NSEvent, NSFont, NSImage, NSMenu,
+    NSScrollView, NSTextField, NSTitlePosition, NSView, NSWindow, NSWindowOcclusionState,
 };
 use objc2_core_graphics::{CGColor, CGImage};
-use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, ns_string};
+use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, ns_string};
 use objc2_quartz_core::{
     CALayer, CATransaction, kCAFilterTrilinear, kCAGravityResizeAspect, kCAGravityResizeAspectFill,
 };
@@ -237,10 +236,7 @@ fn logo() -> Retained<NSImage> {
     let light = open(include_bytes!("../../data/logo-light.png"));
     let dark = open(include_bytes!("../../data/logo-dark.png"));
     let paint = RcBlock::new(move |area: NSRect| {
-        let names = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
-        let now = NSAppearance::currentDrawingAppearance();
-        let best = now.bestMatchFromAppearancesWithNames(&NSArray::from_slice(&names));
-        let is_dark = best.is_some_and(|b| &*b == names[1]);
+        let is_dark = avatar::is_dark(&NSAppearance::currentDrawingAppearance());
         if let Some(logo) = if is_dark { &dark } else { &light } {
             logo.drawInRect(area);
         }

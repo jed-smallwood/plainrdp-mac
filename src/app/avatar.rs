@@ -2,17 +2,18 @@
 //! circle.
 
 use std::path::Path;
+use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{AnyThread, Message};
 use objc2_app_kit::{
-    NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace,
-    NSFont, NSFontAttributeName, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSImage,
-    NSStringDrawing,
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBezierPath, NSBitmapImageFileType,
+    NSBitmapImageRep, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace, NSFont, NSFontAttributeName,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSStringDrawing,
 };
-use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSArray, NSDictionary, NSPoint, NSRect, NSSize};
 
 use super::{rect, ui};
 use crate::profile::{self, Profile};
@@ -22,13 +23,35 @@ pub fn color(name: &str) -> Retained<NSColor> {
     match name {
         "blue" => NSColor::systemBlueColor(),
         "purple" => NSColor::systemPurpleColor(),
-        "pink" => NSColor::systemPinkColor(),
+        "pink" => pink(),
         "red" => NSColor::systemRedColor(),
         "orange" => NSColor::systemOrangeColor(),
         "green" => NSColor::systemGreenColor(),
         "teal" => NSColor::systemTealColor(),
         _ => NSColor::systemGrayColor(),
     }
+}
+
+/// The Mac's own is hard to tell from its red.
+fn pink() -> Retained<NSColor> {
+    let choose = RcBlock::new(|look: NonNull<NSAppearance>| {
+        // SAFETY: AppKit gives the appearance that it's drawing in.
+        let (red, green, blue) = if is_dark(unsafe { look.as_ref() }) {
+            (1.0, 0.47, 0.71)
+        } else {
+            (0.91, 0.30, 0.55)
+        };
+        let color = NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, 1.0);
+        NonNull::new(Retained::autorelease_ptr(color)).expect("a colour isn't null")
+    });
+    // SAFETY: the block returns a colour, as it should.
+    unsafe { NSColor::colorWithName_dynamicProvider(None, &choose) }
+}
+
+pub fn is_dark(look: &NSAppearance) -> bool {
+    let names = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
+    let best = look.bestMatchFromAppearancesWithNames(&NSArray::from_slice(&names));
+    best.is_some_and(|b| &*b == names[1])
 }
 
 pub fn of(p: &Profile, side: f64) -> Retained<NSImage> {

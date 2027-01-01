@@ -115,6 +115,7 @@ pub struct Editor {
     ssh_keys: Retained<NSButton>,
     ssh_host: Retained<NSTextField>,
     ssh_user: Retained<NSTextField>,
+    remove: Retained<NSButton>,
     save: Retained<NSButton>,
     /// Rows that come and go.
     grid: RefCell<Option<Retained<NSGridView>>>,
@@ -303,6 +304,7 @@ pub fn open(
         ssh_keys: checkbox(mtm, "Git there can use this Mac’s keys", p.ssh_keys),
         ssh_host: field(mtm, &p.ssh_host, "Only if it isn’t the computer’s own"),
         ssh_user: field(mtm, &p.ssh_user, "Only if it’s another one"),
+        remove: ui::button(mtm, "Remove", || {}),
         save: ui::button(mtm, "Save", || {}),
         grid: RefCell::default(),
         desktop_grid: RefCell::default(),
@@ -331,10 +333,9 @@ impl RetainWindow for NSWindow {
 impl Editor {
     fn lay_out(&self, mtm: MainThreadMarker) {
         let choose = ui::button(mtm, "Choose Picture…", || {});
-        let remove = ui::button(mtm, "Remove", || {});
         choose.setTag(1);
-        remove.setTag(2);
-        let pictures = ui::stack(mtm, false, 8.0, &[&choose, &remove]);
+        self.remove.setTag(2);
+        let pictures = ui::stack(mtm, false, 8.0, &[&choose, &self.remove]);
         let swatches: Vec<&NSView> = self.swatches.iter().map(|(_, s)| &***s as &NSView).collect();
         let swatches = ui::stack(mtm, false, 2.0, &swatches);
         let looks = ui::stack(mtm, true, 8.0, &[&pictures, &swatches]);
@@ -555,6 +556,7 @@ impl Editor {
             None => p.avatar_path().and_then(|path| ui::open_image(&path)),
             Some(path) => ui::open_image(path),
         };
+        self.remove.setEnabled(picture.is_some());
         self.face
             .setImage(Some(&avatar::draw(p.initials(), p.color_name(), picture, 64.0)));
         for (name, swatch) in &self.swatches {

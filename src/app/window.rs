@@ -138,7 +138,9 @@ struct Own {
     _delegate: Retained<Delegate>,
     /// Closing it puts the session back in a tab.
     returns: bool,
-    /// So does leaving full screen.
+    /// The place it had among the tabs.
+    place: usize,
+    /// Leaving full screen does so too.
     only_full_screen: bool,
 }
 
@@ -322,9 +324,13 @@ impl Session {
             window: window.clone(),
             _delegate: delegate,
             returns,
+            place: usize::MAX,
             only_full_screen: full_screen && returns,
         });
-        library::get(mtm).remove_tab(self.id);
+        let place = library::get(mtm).remove_tab(self.id);
+        if let (Some(place), Some(own)) = (place, &mut *self.own.borrow_mut()) {
+            own.place = place;
+        }
         self.pane.removeFromSuperview();
         self.pane.setHidden(false);
         ui::fill(
@@ -345,9 +351,10 @@ impl Session {
         if self.is_in_tab() {
             return;
         }
+        let place = self.own.borrow().as_ref().map_or(usize::MAX, |own| own.place);
         self.pane.removeFromSuperview();
         self.close_own();
-        library::get(self.pane.mtm()).add_tab(self, usize::MAX);
+        library::get(self.pane.mtm()).add_tab(self, place);
         self.show();
         library::sessions_changed();
     }

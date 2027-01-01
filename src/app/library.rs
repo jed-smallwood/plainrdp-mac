@@ -485,20 +485,19 @@ impl Library {
     }
 
     /// Shows the next one instead, if it was the one shown.
-    pub fn remove_tab(&self, id: u32) {
+    /// Returns its place.
+    pub fn remove_tab(&self, id: u32) -> Option<usize> {
         let (at, next) = {
             let mut tabs = self.tabs.borrow_mut();
-            let Some(at) = tabs.iter().position(|t| *t == id) else {
-                return;
-            };
+            let at = tabs.iter().position(|t| *t == id)?;
             tabs.remove(at);
             (at, tabs.get(at).or(tabs.last()).copied())
         };
-        let _ = at;
         if shows(id) {
             self.go(next.map_or(Shown::Overview, Shown::Session));
         }
         self.fill_tabs();
+        Some(at)
     }
 
     pub fn has_tabs(&self) -> bool {
