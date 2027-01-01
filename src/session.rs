@@ -21,8 +21,8 @@ use objc2_app_kit::NSPasteboard;
 
 use crate::dib;
 use crate::frame;
-use crate::ipc::{Cert, Clip, FromSession, Pointer, ToSession};
-use crate::native::{self, PrCallbacks, PrClip, PrContext, from_c};
+use crate::ipc::{Cert, Clip, Display, FromSession, Pointer, ToSession};
+use crate::native::{self, PrCallbacks, PrClip, PrContext, PrDisplay, from_c};
 use crate::picture;
 
 /// How long to wait before each attempt to connect again.
@@ -341,6 +341,10 @@ unsafe extern "C" fn on_paste(user: *mut c_void, kind: PrClip, size: *mut usize)
     }
 }
 
+fn for_native(displays: &[Display]) -> Vec<PrDisplay> {
+    displays.iter().map(PrDisplay::from).collect()
+}
+
 /// Passes on what the app says until it closes the pipe, which also happens
 /// if it crashes. Then the session ends, whatever FreeRDP is doing.
 fn read_messages(
@@ -376,7 +380,10 @@ fn read_messages(
                 ext: false,
             } => unsafe { native::pr_mouse(pc, flags, x, y) },
             ToSession::Mouse { flags, x, y, ext: true } => unsafe { native::pr_mouse_ext(pc, flags, x, y) },
-            ToSession::Resize { width, height, scale } => unsafe { native::pr_resize(pc, width, height, scale) },
+            ToSession::LayOut { displays } => {
+                let displays = for_native(&displays);
+                unsafe { native::pr_lay_out(pc, displays.as_ptr(), displays.len()) };
+            }
             ToSession::CertReply { accept } => {
                 let _ = replies.send(Reply::Cert(accept));
             }
@@ -465,7 +472,7 @@ pub fn main() -> ! {
         .read_line(&mut first)
         .ok()
         .and_then(|_| serde_json::from_str(&first).ok());
-    let Some(ToSession::Start { args }) = start else {
+    let Some(ToSession::Start { args, displays }) = start else {
         eprintln!("plainrdp: this is for PlainRDP itself to run");
         std::process::exit(2);
     };
@@ -506,6 +513,12 @@ pub fn main() -> ! {
     if pc.is_null() {
         state.send(&FromSession::BadArgs);
         std::process::exit(2);
+    }
+    if displays.len() > 1 {
+        let displays = for_native(&displays);
+        if unsafe { native::pr_start_on(pc, displays.as_ptr(), displays.len()) } == 0 {
+            eprintln!("plainrdp: FreeRDP refused these displays");
+        }
     }
     CONTEXT.store(pc, Ordering::Release);
     std::thread::spawn(move || read_messages(state, stdin, sender, paster));

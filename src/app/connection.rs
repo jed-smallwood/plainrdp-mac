@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use dispatch2::DispatchQueue;
 
-use crate::ipc::{FromSession, ToSession};
+use crate::ipc::{Display, FromSession, ToSession};
 
 /// How long a session's process may take to end.
 const PATIENCE: Duration = Duration::from_secs(6);
@@ -30,6 +30,7 @@ impl Connection {
     /// the end if the process didn't say why it ended.
     pub fn start(
         args: Vec<String>,
+        displays: Vec<Display>,
         log: &Path,
         on_message: impl Fn(Option<FromSession>) + Clone + Send + 'static,
     ) -> Result<Self, Error> {
@@ -46,7 +47,7 @@ impl Connection {
             child: Arc::new(Mutex::new(child)),
             dirty: Arc::default(),
         };
-        this.send(&ToSession::Start { args });
+        this.send(&ToSession::Start { args, displays });
 
         let (child, dirty) = (this.child.clone(), this.dirty.clone());
         std::thread::spawn(move || {

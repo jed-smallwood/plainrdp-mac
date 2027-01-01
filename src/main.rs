@@ -7,6 +7,7 @@
 mod app;
 mod args;
 mod dib;
+mod displays;
 mod ending;
 mod frame;
 mod ipc;

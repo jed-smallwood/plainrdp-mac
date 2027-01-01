@@ -80,7 +80,8 @@ struct PrContext
 	CRITICAL_SECTION resize_lock;
 	BOOL resize_lock_ready;
 	BOOL resize_pending;
-	UINT32 resize_w, resize_h, resize_scale;
+	PrDisplay displays[PR_MAX_DISPLAYS];
+	size_t display_count;
 	UINT64 layout_sent_ms; /* session loop's thread only */
 
 	CliprdrClientContext* clip; /* session loop's thread only */
@@ -252,6 +253,27 @@ static BOOL pr_pointer_set_position(rdpContext* context, UINT32 x, UINT32 y)
  * own clients wait 500 ms too). */
 #define PR_LAYOUT_MIN_DELAY_MS 500
 
+/* RDP knows only 100, 140 and 180. */
+static UINT32 pr_device_scale(UINT32 scale)
+{
+	return scale > 100 ? 180 : 100;
+}
+
+/* Whether they can be sent: of sane sizes, and one primary at 0, 0. */
+static BOOL pr_displays_ok(const PrDisplay* displays, size_t count)
+{
+	size_t primaries = 0;
+	for (size_t i = 0; i < count && i < PR_MAX_DISPLAYS; i++)
+	{
+		const PrDisplay* d = &displays[i];
+		if (d->width < 200 || d->height < 200 || d->width > 8192 || d->height > 8192 ||
+		    abs(d->x) > 32767 || abs(d->y) > 32767 || (d->primary && (d->x != 0 || d->y != 0)))
+			return FALSE;
+		primaries += d->primary != 0;
+	}
+	return count <= PR_MAX_DISPLAYS && primaries == 1;
+}
+
 /* Sends the wanted layout if one is due. Runs only on the session loop's
  * thread. Returns how long to wait before calling again (INFINITE: nothing
  * is waiting). */
@@ -267,15 +289,15 @@ static DWORD pr_service_layout(PrContext* pc)
 		LOG("display control ready (up to %u monitors, area %ux%u)", pc->disp_max_monitors,
 		    pc->disp_area_a, pc->disp_area_b);
 		pc->layout_sent_ms = GetTickCount64();
-		if (pc->resize_w)
+		if (pc->display_count)
 			pc->resize_pending = TRUE;
 	}
 	const UINT64 now = GetTickCount64();
 	const UINT64 due = pc->layout_sent_ms + PR_LAYOUT_MIN_DELAY_MS;
 	const BOOL wanted = pc->disp && atomic_load(&pc->disp_ready) && pc->resize_pending;
-	UINT32 w = pc->resize_w & ~1u; /* must be even */
-	UINT32 h = pc->resize_h;
-	const UINT32 scale = pc->resize_scale;
+	PrDisplay displays[PR_MAX_DISPLAYS];
+	size_t count = pc->display_count;
+	memcpy(displays, pc->displays, sizeof(displays));
 	if (wanted && now >= due)
 		pc->resize_pending = FALSE;
 	LeaveCriticalSection(&pc->resize_lock);
@@ -284,26 +306,45 @@ static DWORD pr_service_layout(PrContext* pc)
 	if (now < due)
 		return (DWORD)(due - now);
 
-	/* Keep within the area the server says it supports, or it ignores us. */
-	const UINT64 max_area = (UINT64)pc->disp_area_a * pc->disp_area_b *
-	                        (pc->disp_max_monitors ? pc->disp_max_monitors : 1);
-	if (max_area && (UINT64)w * h > max_area)
+	const UINT32 max_monitors = pc->disp_max_monitors ? pc->disp_max_monitors : 1;
+	if (count > max_monitors)
 	{
-		const double f = sqrt((double)max_area / ((double)w * h));
-		w = (UINT32)(w * f) & ~1u;
-		h = (UINT32)(h * f);
+		LOG("the computer can't use %zu displays", count);
+		for (size_t i = 0; i < count; i++)
+			if (displays[i].primary)
+				displays[0] = displays[i];
+		count = 1;
+	}
+	/* Keep within the area the server says it supports, or it ignores us. Several
+	 * displays would no longer fit together. */
+	const UINT64 max_area = (UINT64)pc->disp_area_a * pc->disp_area_b * max_monitors;
+	const UINT64 area = (UINT64)displays[0].width * displays[0].height;
+	if (count == 1 && max_area && area > max_area)
+	{
+		const double f = sqrt((double)max_area / (double)area);
+		displays[0].width = (UINT32)(displays[0].width * f);
+		displays[0].height = (UINT32)(displays[0].height * f);
 	}
 
-	DISPLAY_CONTROL_MONITOR_LAYOUT layout = { 0 };
-	layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
-	layout.Width = w;
-	layout.Height = h;
-	layout.Orientation = ORIENTATION_LANDSCAPE;
-	layout.DesktopScaleFactor = scale;
-	layout.DeviceScaleFactor = scale > 100 ? 180 : 100;
+	DISPLAY_CONTROL_MONITOR_LAYOUT layout[PR_MAX_DISPLAYS] = { 0 };
+	for (size_t i = 0; i < count; i++)
+	{
+		const PrDisplay* d = &displays[i];
+		layout[i].Flags = d->primary ? DISPLAY_CONTROL_MONITOR_PRIMARY : 0;
+		layout[i].Left = d->x;
+		layout[i].Top = d->y;
+		layout[i].Width = d->width & ~1u; /* must be even */
+		layout[i].Height = d->height;
+		layout[i].Orientation = ORIENTATION_LANDSCAPE;
+		layout[i].DesktopScaleFactor = d->scale;
+		layout[i].DeviceScaleFactor = pr_device_scale(d->scale);
+	}
 	pc->layout_sent_ms = now;
-	const UINT rc = pc->disp->SendMonitorLayout(pc->disp, 1, &layout);
-	LOG("monitor layout %ux%u at %u%%: %s", w, h, scale, rc == CHANNEL_RC_OK ? "sent" : "failed");
+	const UINT rc = pc->disp->SendMonitorLayout(pc->disp, (UINT32)count, layout);
+	for (size_t i = 0; i < count; i++)
+		LOG("monitor layout %ux%u%+d%+d at %u%%: %s", layout[i].Width, layout[i].Height,
+		    layout[i].Left, layout[i].Top, layout[i].DesktopScaleFactor,
+		    rc == CHANNEL_RC_OK ? "sent" : "failed");
 	return INFINITE;
 }
 
@@ -1214,6 +1255,36 @@ static UINT32 pr_reconnect(PrContext* pc)
 	return dropped ? dropped : FREERDP_ERROR_CONNECT_TRANSPORT_FAILED;
 }
 
+int pr_start_on(PrContext* pc, const PrDisplay* displays, size_t count)
+{
+	rdpSettings* settings = pc->common.context.settings;
+	rdpMonitor monitors[PR_MAX_DISPLAYS] = { 0 };
+	if (!pr_displays_ok(displays, count))
+		return 0;
+	INT32 left = 0, top = 0, right = 0, bottom = 0;
+	for (size_t i = 0; i < count; i++)
+	{
+		const PrDisplay* d = &displays[i];
+		monitors[i].x = d->x;
+		monitors[i].y = d->y;
+		monitors[i].width = (INT32)d->width;
+		monitors[i].height = (INT32)d->height;
+		monitors[i].is_primary = d->primary != 0;
+		monitors[i].attributes.orientation = ORIENTATION_LANDSCAPE;
+		monitors[i].attributes.desktopScaleFactor = d->scale;
+		monitors[i].attributes.deviceScaleFactor = pr_device_scale(d->scale);
+		left = MIN(left, d->x);
+		top = MIN(top, d->y);
+		right = MAX(right, d->x + (INT32)d->width);
+		bottom = MAX(bottom, d->y + (INT32)d->height);
+	}
+	return freerdp_settings_set_bool(settings, FreeRDP_UseMultimon, TRUE) &&
+	       freerdp_settings_set_bool(settings, FreeRDP_HasMonitorAttributes, TRUE) &&
+	       freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, (UINT32)(right - left)) &&
+	       freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, (UINT32)(bottom - top)) &&
+	       freerdp_settings_set_monitor_def_array_sorted(settings, monitors, count);
+}
+
 uint32_t pr_run(PrContext* pc)
 {
 	rdpContext* context = &pc->common.context;
@@ -1281,16 +1352,15 @@ const char* pr_error_info_name(uint32_t code)
 	return pr_str(freerdp_get_error_info_name(code));
 }
 
-void pr_resize(PrContext* pc, uint32_t width, uint32_t height, uint32_t scale)
+void pr_lay_out(PrContext* pc, const PrDisplay* displays, size_t count)
 {
-	if (width < 200 || height < 200 || width > 8192 || height > 8192)
+	if (!pr_displays_ok(displays, count))
 		return;
 	EnterCriticalSection(&pc->resize_lock);
-	if (pc->resize_w != width || pc->resize_h != height || pc->resize_scale != scale)
+	if (pc->display_count != count || memcmp(pc->displays, displays, count * sizeof(*displays)) != 0)
 	{
-		pc->resize_w = width;
-		pc->resize_h = height;
-		pc->resize_scale = scale;
+		memcpy(pc->displays, displays, count * sizeof(*displays));
+		pc->display_count = count;
 		pc->resize_pending = TRUE;
 	}
 	LeaveCriticalSection(&pc->resize_lock);

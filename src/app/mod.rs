@@ -138,6 +138,12 @@ define_class!(
             library.import_files(&paths);
         }
 
+        #[unsafe(method(applicationDidChangeScreenParameters:))]
+        fn did_change_screen_parameters(&self, _: &NSNotification) {
+            // macOS moves windows off a display that's gone first.
+            later(Duration::from_secs(1), window::screens_changed);
+        }
+
         /// Closes what sharing SSH keys left open, on both computers.
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _: &NSNotification) {
@@ -387,6 +393,7 @@ fn main_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &Delegate) ->
         "f",
         command | Mod::Control,
     );
+    item(&m, "Use All Displays", sel!(toggleAllDisplays:), "", command);
 
     let m = menu("Session");
     item(

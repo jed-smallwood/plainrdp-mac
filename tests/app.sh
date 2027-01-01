@@ -22,6 +22,7 @@ app="$PWD/build/PlainRDP.app/"
 
 clean_up() {
     pkill -f "$app" || true
+    [ -z "${second:-}" ] || kill "$second" || true
     [ -z "${server:-}" ] || kill "$server" || true
     cp "$HOME/Library/Logs/PlainRDP/"*.log "$dir/server.log" "$shots/" 2>/dev/null || true
 }
@@ -41,6 +42,8 @@ connection "Test Computer" 127.0.0.1:$port test-1 teal
 connection "Build Server" 127.0.0.1:1 test-2 orange
 connection "Office" office.example.com test-3 purple
 connection "Shares Keys" localhost:$port test-4 pink
+connection "Everywhere" 127.0.0.1:$port test-5 red
+printf 'screen mode id:i:2\r\nuse multimon:i:1\r\n' >>"$connections/Everywhere.rdp"
 printf 'x-plainrdp ssh keys:i:1\r\n' >>"$connections/Shares Keys.rdp"
 
 # macOS asks before one program gets a password that another saved. This says that
@@ -190,5 +193,74 @@ menu Window Overview
 shot dark-overview
 menu View "Show Only Avatars"
 shot dark-avatars
+pgrep -f "$app" >/dev/null
+pkill -f "$app"
+sleep 1
+
+# With a second display.
+xcrun clang -fobjc-arc -Wall -Werror tests/virtual-display.m -framework AppKit -o "$dir/virtual-display"
+"$dir/virtual-display" 1280 720 >"$dir/second.log" 2>&1 &
+second=$!
+for _ in $(seq 20); do
+    grep -q "separate spaces" "$dir/second.log" && break
+    sleep 0.5
+done
+cat "$dir/second.log"
+read -r _ x1 y1 w1 h1 x2 y2 w2 h2 <"$dir/second.log"
+[ -n "${h2:-}" ] || {
+    echo "FAILED: there's no second display" >&2
+    exit 1
+}
+both() { screencapture -x "$shots/$1-1.png" "$shots/$1-2.png" || true; }
+# said TEXT: what the computer said since the last time.
+said_before=0
+said() {
+    for _ in $(seq 30); do
+        tail -n +$((said_before + 1)) "$dir/server.log" | grep -qE "$1" && return
+        sleep 0.5
+    done
+    echo "FAILED: with two displays, the computer never said: $1" >&2
+    tail -n +$((said_before + 1)) "$dir/server.log" >&2
+    both failed
+    exit 1
+}
+mark() { said_before=$(wc -l <"$dir/server.log"); }
+two="$w1"x"[0-9]+\\+0\\+0@[0-9]+\\* $w2"x
+
+mark
+open -n build/PlainRDP.app --env PLAINRDP_DATA_DIR="$PLAINRDP_DATA_DIR" --args "Everywhere"
+said "started on $two"
+sleep 8
+both everywhere
+# A click on each display, and a drag from one to the other.
+mark
+click() { drag "$1" "$2" "$1" "$2"; }
+click $((x1 + 300)) $((y1 + 300))
+said "button 9000 300 300"
+click $((x2 + 200)) $((y2 + 300))
+said "button 9000 $((w1 + 200)) "
+press 'keystroke "a"'
+said "key down 1e"
+both everywhere-clicked
+drag $((x2 + 300)) $((y2 + 300)) $((x1 + 400)) $((y1 + 400))
+said "button 1000 400 400"
+# Out of it, by the other display's window, and in again from the tab.
+mark
+press 'keystroke "f" using {command down, control down}'
+said "layout [0-9]+x[0-9]+\\+0\\+0@[0-9]+\\*$"
+sleep 3
+both everywhere-left
+mark
+menu View "Use All Displays"
+said "layout $two"
+sleep 2
+both everywhere-again
+# The second display goes, and the session stays.
+mark
+kill "$second"
+second=
+said "layout $w1"'x[0-9]+\+0\+0@[0-9]+\*$'
+sleep 3
+shot everywhere-one-gone
 pgrep -f "$app" >/dev/null
 echo "the app works"

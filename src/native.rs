@@ -2,9 +2,35 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
+use crate::ipc::Display;
+
 #[repr(C)]
 pub struct PrContext {
     _private: [u8; 0],
+}
+
+/// PrDisplay.
+#[repr(C)]
+pub struct PrDisplay {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale: u32,
+    primary: i32,
+}
+
+impl From<&Display> for PrDisplay {
+    fn from(d: &Display) -> Self {
+        Self {
+            x: d.x,
+            y: d.y,
+            width: d.width,
+            height: d.height,
+            scale: d.scale,
+            primary: d.primary as i32,
+        }
+    }
 }
 
 /// Clipboard kinds: UTF-16 text, a PNG, a Windows bitmap, or files.
@@ -56,13 +82,14 @@ pub struct PrCallbacks {
 unsafe extern "C" {
     fn freerdp_get_version_string() -> *const c_char;
     pub fn pr_new(argc: c_int, argv: *mut *mut c_char, video: c_int, cb: *const PrCallbacks) -> *mut PrContext;
+    pub fn pr_start_on(pc: *mut PrContext, displays: *const PrDisplay, count: usize) -> c_int;
     pub fn pr_run(pc: *mut PrContext) -> u32;
     pub fn pr_error_info(pc: *mut PrContext) -> u32;
     pub fn pr_error_name(code: u32) -> *const c_char;
     pub fn pr_error_info_name(code: u32) -> *const c_char;
     // These may be called from any thread.
     pub fn pr_stop(pc: *mut PrContext);
-    pub fn pr_resize(pc: *mut PrContext, width: u32, height: u32, scale: u32);
+    pub fn pr_lay_out(pc: *mut PrContext, displays: *const PrDisplay, count: usize);
     pub fn pr_key(pc: *mut PrContext, down: c_int, repeat: c_int, key: u32);
     pub fn pr_mouse(pc: *mut PrContext, flags: u16, x: u16, y: u16);
     pub fn pr_mouse_ext(pc: *mut PrContext, flags: u16, x: u16, y: u16);
