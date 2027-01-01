@@ -95,6 +95,68 @@ press 'keystroke "127.0.0.1:1"'
 press 'key code 36'
 sleep 2
 shot tabs
+# windows NUMBER: how many there should be.
+windows() {
+    local count
+    count=$(osascript -e 'tell application "System Events" to count windows of process "plainrdp"') || return 0
+    [ "$count" = "$1" ] && return
+    echo "FAILED: there are $count windows, not $1" >&2
+    shot failed
+    exit 1
+}
+windows 1
+menu Window "Show Previous Tab"
+menu Session "Move to New Window"
+shot own-window
+windows 2
+# Closing it puts the session back in a tab.
+menu File "Close Tab"
+windows 1
+shot back-in-a-tab
+# Full screen is a window of its own, and the tab comes back after it.
+press 'keystroke "f" using {command down, control down}'
+sleep 3
+shot full-screen
+press 'keystroke "f" using {command down, control down}'
+sleep 3
+windows 1
+shot after-full-screen
+# drag X Y TO-X TO-Y
+drag() {
+    osascript -l JavaScript "$dir/drag.js" "$@" || echo "couldn't drag"
+    sleep 2
+}
+cat >"$dir/drag.js" <<'JS'
+ObjC.import("CoreGraphics");
+function run(args) {
+    const [x, y, toX, toY] = args.map(Number);
+    const post = (kind, x, y) => {
+        $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), kind, $.CGPointMake(x, y), 0));
+        delay(0.05);
+    };
+    post($.kCGEventMouseMoved, x, y);
+    post($.kCGEventLeftMouseDown, x, y);
+    for (let i = 1; i <= 20; i++)
+        post($.kCGEventLeftMouseDragged, x + ((toX - x) * i) / 20, y + ((toY - y) * i) / 20);
+    post($.kCGEventLeftMouseUp, toX, toY);
+}
+JS
+# Where the two tabs are, which depends on the screen.
+read -r left top width < <(osascript -e 'tell application "System Events" to tell window 1 of process "plainrdp"
+    set {x, y} to position
+    set {w, h} to size
+    return (x as text) & " " & y & " " & w
+end tell') || true
+tabs=$((left + 313)) room=$((width - 364)) row=$((top + 25))
+first=$((tabs + room / 4)) second=$((tabs + room * 3 / 4))
+drag $first $row $second $row
+shot dragged-along
+windows 1
+drag $second $row $second $((row + 250))
+shot dragged-out
+windows 2
+menu File "Close Tab"
+windows 1
 menu Window Overview
 shot overview-two
 menu File "New Connection…"
@@ -108,5 +170,25 @@ press 'keystroke "Shares Keys"'
 press 'key code 36'
 sleep 3
 shot keys
+pgrep -f "$app" >/dev/null
+pkill -f "$app"
+sleep 1
+
+# In the dark, with a picture, and only avatars in the sidebar.
+osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' || true
+picture=$(find "/System/Library/Desktop Pictures" -maxdepth 1 -name "*.heic" | sort | head -1)
+[ -z "$picture" ] || sips -s format jpeg -Z 1600 "$picture" --out "$PLAINRDP_DATA_DIR/overview-background.jpg" >/dev/null
+open -n build/PlainRDP.app --env PLAINRDP_DATA_DIR="$PLAINRDP_DATA_DIR" --args "Build Server"
+sleep 5
+shot dark-error
+press 'keystroke "l" using command down'
+press 'keystroke "Test Computer"'
+press 'key code 36'
+sleep 3
+shot dark-session
+menu Window Overview
+shot dark-overview
+menu View "Show Only Avatars"
+shot dark-avatars
 pgrep -f "$app" >/dev/null
 echo "the app works"

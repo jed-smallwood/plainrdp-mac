@@ -9,8 +9,10 @@ mod keys;
 mod library;
 mod notice;
 mod overview;
+mod page;
 mod prompts;
 mod proton;
+mod tabs;
 mod ui;
 mod view;
 mod window;
@@ -25,14 +27,16 @@ use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSBackingStoreType, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem,
-    NSWindow, NSWindowStyleMask,
+    NSApplicationTerminateReply, NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn,
+    NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSArray, NSNotification, NSObject, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string};
 
 pub fn run(host: Option<String>) {
     let mtm = MainThreadMarker::new().expect("the app starts on the main thread");
     let app = NSApplication::sharedApplication(mtm);
+    // The tabs are the app's own.
+    NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     let delegate = Delegate::new(mtm, host);
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -188,13 +192,34 @@ define_class!(
 
         #[unsafe(method(showOverview:))]
         fn show_overview(&self, _: Option<&AnyObject>) {
-            library::get(self.mtm()).show();
+            library::get(self.mtm()).show_overview();
         }
 
-        /// The + at the end of the tabs.
-        #[unsafe(method(newWindowForTab:))]
-        fn new_window_for_tab(&self, _: Option<&AnyObject>) {
-            library::get(self.mtm()).focus_quick_connect();
+        /// The tab, or a window without one.
+        #[unsafe(method(closeTab:))]
+        fn close_tab(&self, _: Option<&AnyObject>) {
+            let library = library::get(self.mtm());
+            let key = NSApplication::sharedApplication(self.mtm()).keyWindow();
+            match key {
+                Some(key) if key == library.window => library.close_shown(),
+                Some(key) => key.performClose(None),
+                None => {}
+            }
+        }
+
+        #[unsafe(method(nextTab:))]
+        fn next_tab(&self, _: Option<&AnyObject>) {
+            library::get(self.mtm()).step(1);
+        }
+
+        #[unsafe(method(previousTab:))]
+        fn previous_tab(&self, _: Option<&AnyObject>) {
+            library::get(self.mtm()).step(-1);
+        }
+
+        #[unsafe(method(toggleAvatars:))]
+        fn toggle_avatars(&self, _: Option<&AnyObject>) {
+            library::get(self.mtm()).toggle_compact();
         }
 
         #[unsafe(method(importConnections:))]
@@ -233,6 +258,12 @@ define_class!(
                 Some(a) if [sel!(editConnection:), sel!(exportConnection:), sel!(deleteConnection:)].contains(&a) => {
                     library::get(self.mtm()).has_selection()
                 }
+                Some(a) if [sel!(nextTab:), sel!(previousTab:)].contains(&a) => library::get(self.mtm()).has_tabs(),
+                Some(a) if a == sel!(toggleAvatars:) => {
+                    let on = library::get(self.mtm()).is_compact();
+                    item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+                    true
+                }
                 Some(a) if a == sel!(saveConnection:) => self.unsaved().is_some(),
                 _ => true,
             }
@@ -251,9 +282,7 @@ impl Delegate {
 
     /// The connection in front, if it isn't saved.
     fn unsaved(&self) -> Option<crate::profile::Profile> {
-        window::in_front(self.mtm())
-            .map(|s| s.profile())
-            .filter(|p| p.path.is_none())
+        window::in_front().map(|s| s.profile()).filter(|p| p.path.is_none())
     }
 }
 
@@ -329,7 +358,8 @@ fn main_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &Delegate) ->
     item(&m, "Export Connection…", sel!(exportConnection:), "", command);
     item(&m, "Delete Connection…", sel!(deleteConnection:), "", command);
     line(&m);
-    item(&m, "Close Window", sel!(performClose:), "w", command);
+    item(&m, "Close Tab", sel!(closeTab:), "w", command);
+    item(&m, "Close Window", sel!(performClose:), "W", command);
 
     let m = menu("Edit");
     item(&m, "Undo", sel!(undo:), "z", command);
@@ -342,6 +372,7 @@ fn main_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &Delegate) ->
 
     let m = menu("View");
     item(&m, "Toggle Sidebar", sel!(toggleSidebar:), "s", command | Mod::Control);
+    item(&m, "Show Only Avatars", sel!(toggleAvatars:), "", command);
     let backdrop = NSMenuItem::new(mtm);
     backdrop.setTitle(ns_string!("Overview Background"));
     let choices = NSMenu::new(mtm);
@@ -369,7 +400,9 @@ fn main_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &Delegate) ->
     item(&m, "Send Ctrl+Alt+Del", sel!(sendCtrlAltDel:), "", command);
     item(&m, "Press Windows Key", sel!(pressWindowsKey:), "", command);
     line(&m);
+    item(&m, "Move to New Window", sel!(moveSession:), "", command);
     item(&m, "Show Log", sel!(showSessionLog:), "", command);
+    item(&m, "Reconnect", sel!(reconnectSession:), "", command);
     item(&m, "Disconnect", sel!(disconnectSession:), "", command);
 
     let m = menu("Window");
@@ -377,6 +410,8 @@ fn main_menu(mtm: MainThreadMarker, app: &NSApplication, delegate: &Delegate) ->
     item(&m, "Zoom", sel!(performZoom:), "", command);
     line(&m);
     item(&m, "Overview", sel!(showOverview:), "o", command | Mod::Control);
+    item(&m, "Show Previous Tab", sel!(previousTab:), "{", command);
+    item(&m, "Show Next Tab", sel!(nextTab:), "}", command);
     line(&m);
     item(&m, "Bring All to Front", sel!(arrangeInFront:), "", command);
     app.setWindowsMenu(Some(&m));

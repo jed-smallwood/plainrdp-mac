@@ -102,7 +102,7 @@ impl Asker {
     fn confirm(&self, title: &'static str, text: String, [yes, no]: [&'static str; 2]) -> Answer {
         let answer = self.on_session(move |session, sender| {
             let id = session.id;
-            let sheet = prompts::confirm(session.window(), title, &text, yes, no, move |ok| {
+            let sheet = prompts::confirm(&session.window(), title, &text, yes, no, move |ok| {
                 forget_sheet(id);
                 let _ = sender.send(ok);
             });
@@ -114,7 +114,7 @@ impl Asker {
     fn secret(&self, title: &'static str, text: String, can_remember: bool) -> Answer {
         let answer = self.on_session(move |session, sender| {
             let id = session.id;
-            let sheet = prompts::secret(session.window(), title, &text, can_remember, move |answer| {
+            let sheet = prompts::secret(&session.window(), title, &text, can_remember, move |answer| {
                 forget_sheet(id);
                 let _ = sender.send(answer);
             });
@@ -178,7 +178,7 @@ pub fn share(session: &Session) -> Option<Link> {
             };
             // Signed out of Proton Pass: sign in here, then try again.
             if managers::needs_proton_sign_in(&message) {
-                proton::sign_in(session.window(), move |ok| {
+                proton::sign_in(&session.window(), move |ok| {
                     if let Some(session) = window::find(id).filter(|s| ok && s.shares_keys()) {
                         session.share_keys();
                     }

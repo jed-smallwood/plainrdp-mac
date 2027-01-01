@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSColor, NSView, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow};
+use objc2_app_kit::{NSColor, NSView, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView};
 
 use super::{later, ui, window};
 
@@ -18,14 +18,13 @@ pub struct Notice {
 
 impl Notice {
     /// With details, there's a button to read them. `id` is the session's.
-    pub fn show(&self, id: u32, on: &NSWindow, text: &str, details: Option<String>) {
+    pub fn show(&self, id: u32, content: &NSView, text: &str, details: Option<String>) {
         // Git can use a key many times over: say it once while it's on screen.
         if self.shown.borrow().as_ref().is_some_and(|(t, _)| t == text) {
             return;
         }
         self.hide();
-        let Some(content) = on.contentView() else { return };
-        let mtm = on.mtm();
+        let mtm = content.mtm();
         let label = ui::label(mtm, text);
         label.setTextColor(Some(&NSColor::labelColor()));
         let mut views: Vec<Retained<NSView>> = vec![Retained::into_super(Retained::into_super(label))];
@@ -33,7 +32,7 @@ impl Notice {
         if let Some(details) = details {
             let why = ui::button(mtm, "Why?", move || {
                 if let Some(session) = window::find(id) {
-                    ui::tell(mtm, Some(session.window()), "SSH Keys Aren’t Shared", &details);
+                    ui::tell(mtm, Some(&session.window()), "SSH Keys Aren’t Shared", &details);
                 }
             });
             views.push(Retained::into_super(Retained::into_super(why)));

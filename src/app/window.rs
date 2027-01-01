@@ -1,4 +1,5 @@
-//! A session's window: the desktop, or what's going on while there isn't one.
+//! A session: its desktop, or what's going on while there isn't one. It's in a tab
+//! of the main window, or in a window of its own.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -9,21 +10,20 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSButton, NSColor, NSEvent, NSEventModifierFlags, NSFont,
-    NSLayoutAttribute, NSStackView, NSTextAlignment, NSTextField, NSUserInterfaceLayoutOrientation, NSView, NSWindow,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
-    NSWorkspace,
+    NSEvent, NSEventModifierFlags, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
+    NSWindowTabbingMode, NSWorkspace,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSArray, NSNotification, NSObject, NSSize, NSString, NSURL, ns_string};
+use objc2_foundation::{NSNotification, NSObject, NSPoint, NSSize, NSString, NSURL};
 
 use super::clipboard::Clipboard;
 use super::connection::{self, Connection};
 use super::notice::Notice;
+use super::page::{Choice, Page};
 use super::view::DesktopView;
 use super::{MainOnly, avatar, keychain, keys, later, library, new_window, on_main, prompts, proton, ui};
 use crate::args;
@@ -50,6 +50,8 @@ thread_local! {
     /// The open windows, by number. Only on the main thread.
     static OPEN: RefCell<HashMap<u32, Rc<Session>>> = RefCell::default();
     static LAST: Cell<u32> = const { Cell::new(0) };
+    /// The session that what the user does goes to.
+    static FRONT: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 pub fn find(id: u32) -> Option<Rc<Session>> {
@@ -65,9 +67,34 @@ pub fn of(key: &str) -> Option<Rc<Session>> {
     all().into_iter().find(|s| s.profile.borrow().key() == key)
 }
 
-pub fn in_front(mtm: MainThreadMarker) -> Option<Rc<Session>> {
-    let key = NSApplication::sharedApplication(mtm).keyWindow()?;
-    all().into_iter().find(|s| s.window == key)
+pub fn in_front() -> Option<Rc<Session>> {
+    all().into_iter().find(|s| s.is_in_front())
+}
+
+/// Another window or tab may have come to the front.
+pub fn front_changed() {
+    set_front(in_front());
+}
+
+/// The window in front no longer is.
+pub fn front_left() {
+    set_front(None);
+}
+
+fn set_front(session: Option<Rc<Session>>) {
+    let new = session.as_ref().map(|s| s.id);
+    let old = FRONT.replace(new);
+    if old == new {
+        return;
+    }
+    if let Some(old) = old.and_then(find) {
+        old.view.release_all();
+        old.clipboard.left();
+    }
+    if let Some(session) = session {
+        session.view.sync_locks();
+        session.clipboard.arrived(&session);
+    }
 }
 
 /// A connection was changed, or saved for the first time. Its session takes the
@@ -104,14 +131,27 @@ struct Typed {
     remember: bool,
 }
 
+/// A session's own window, when it isn't in a tab.
+struct Own {
+    window: Retained<NSWindow>,
+    /// The window doesn't keep it.
+    _delegate: Retained<Delegate>,
+    /// Closing it puts the session back in a tab.
+    returns: bool,
+    /// The place it had among the tabs.
+    place: usize,
+    /// Leaving full screen does so too.
+    only_full_screen: bool,
+}
+
 pub struct Session {
     pub id: u32,
     profile: RefCell<Profile>,
-    window: Retained<NSWindow>,
+    /// What moves between tabs and windows: the desktop, and the page over it.
+    pane: Retained<NSView>,
     view: Retained<DesktopView>,
-    status: Status,
-    /// The window doesn't keep its delegate.
-    _delegate: Retained<Delegate>,
+    page: Page,
+    own: RefCell<Option<Own>>,
     connection: RefCell<Option<Connection>>,
     /// Counts connections, to tell messages of an earlier one.
     attempt: Cell<u32>,
@@ -148,38 +188,19 @@ pub fn open(mtm: MainThreadMarker, p: &Profile) {
     }
     let id = LAST.get() + 1;
     LAST.set(id);
-    let style = NSWindowStyleMask::Titled
-        | NSWindowStyleMask::Closable
-        | NSWindowStyleMask::Miniaturizable
-        | NSWindowStyleMask::Resizable;
-    let window = new_window(mtm, NSSize::new(1280.0, 800.0), style);
-    window.setTabbingIdentifier(ns_string!("sessions"));
-    window.setTabbingMode(if p.opens_in_tab() {
-        NSWindowTabbingMode::Preferred
-    } else {
-        NSWindowTabbingMode::Disallowed
-    });
-    window.setRestorable(false);
-    window.setContentMinSize(NSSize::new(480.0, 320.0));
-    window.center();
-
-    let content = window.contentView().expect("a window has a content view");
-    let view = DesktopView::new(mtm, content.bounds());
-    view.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
-    content.addSubview(&view);
-    let delegate = Delegate::new(mtm, id);
-    let status = Status::new(mtm, &delegate, &content);
-    window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    let pane = NSView::new(mtm);
+    let view = DesktopView::new(mtm, pane.bounds());
+    ui::fill(&pane, &view, (0.0, 0.0));
+    let page = Page::new(mtm);
+    ui::fill(&pane, page.view(), (0.0, 0.0));
 
     let session = Rc::new(Session {
         id,
         profile: RefCell::new(p.clone()),
-        window,
+        pane,
         view,
-        status,
-        _delegate: delegate,
+        page,
+        own: RefCell::default(),
         connection: RefCell::default(),
         attempt: Cell::new(0),
         state: RefCell::new(State::Connecting),
@@ -199,20 +220,13 @@ pub fn open(mtm: MainThreadMarker, p: &Profile) {
         sheet: RefCell::default(),
     });
     session.view.set_session(&session);
-    let neighbour = all()
-        .into_iter()
-        .filter(|s| p.opens_in_tab() && s.profile.borrow().opens_in_tab() && !s.window.isMiniaturized())
-        .max_by_key(|s| s.id);
     OPEN.with_borrow_mut(|open| open.insert(id, session.clone()));
-    session.show_name();
-    if let Some(neighbour) = neighbour {
-        neighbour
-            .window
-            .addTabbedWindow_ordered(&session.window, NSWindowOrderingMode::Above);
-    }
-    session.show();
-    if p.screen != ScreenMode::Window {
-        session.window.toggleFullScreen(None);
+    if p.opens_in_tab() {
+        library::get(mtm).add_tab(&session, usize::MAX);
+        session.show();
+    } else {
+        let full = p.screen != ScreenMode::Window;
+        session.move_to_window(None, full, !p.separate_window);
     }
     session.connect();
 }
@@ -224,11 +238,145 @@ impl Session {
 
     /// Whether what the user does goes to this session.
     pub fn is_in_front(&self) -> bool {
-        self.window.isKeyWindow()
+        self.is_shown() && self.window().isKeyWindow()
     }
 
-    pub fn window(&self) -> &NSWindow {
-        &self.window
+    /// Whether its tab is the one chosen, or it has a window of its own.
+    pub fn is_shown(&self) -> bool {
+        self.own.borrow().is_some() || library::shows(self.id)
+    }
+
+    pub fn is_in_tab(&self) -> bool {
+        self.own.borrow().is_none()
+    }
+
+    /// The window it's in.
+    pub fn window(&self) -> Retained<NSWindow> {
+        match &*self.own.borrow() {
+            Some(own) => own.window.clone(),
+            None => library::get(self.pane.mtm()).window.clone(),
+        }
+    }
+
+    pub fn pane(&self) -> &NSView {
+        &self.pane
+    }
+
+    /// Chooses its tab, for a question on it.
+    fn reveal(&self) {
+        if self.is_in_tab() {
+            library::choose_tab(self.id);
+        }
+    }
+
+    /// Gives the desktop the keyboard.
+    pub fn focus(&self) {
+        self.window().makeFirstResponder(Some(&self.view));
+    }
+
+    /// Its tab was chosen: what waited meanwhile can go on.
+    pub fn came_up(&self) {
+        self.focus();
+        self.resized();
+        self.draw();
+    }
+
+    fn end_sheet(&self) {
+        let sheet = self.sheet.take();
+        if let Some(sheet) = sheet
+            && let Some(parent) = sheet.sheetParent()
+        {
+            parent.endSheet(&sheet);
+        }
+    }
+
+    // -- Its own window --------------------------------------------------------
+
+    /// Moves it to a window of its own, with the window's top at a point.
+    /// `returns` is whether it belongs in a tab.
+    pub fn move_to_window(&self, at: Option<NSPoint>, full_screen: bool, returns: bool) {
+        if self.own.borrow().is_some() {
+            return;
+        }
+        let mtm = self.pane.mtm();
+        let size = self.pane.bounds().size;
+        let size = if size.width < 480.0 || size.height < 320.0 {
+            NSSize::new(1280.0, 800.0)
+        } else {
+            size
+        };
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable;
+        let window = new_window(mtm, size, style);
+        window.setRestorable(false);
+        window.setTabbingMode(NSWindowTabbingMode::Disallowed);
+        window.setContentMinSize(NSSize::new(480.0, 320.0));
+        window.setTitle(&NSString::from_str(&self.name()));
+        match at {
+            Some(at) => window.setFrameTopLeftPoint(NSPoint::new(at.x - 90.0, at.y + 14.0)),
+            None => window.center(),
+        }
+        let delegate = Delegate::new(mtm, self.id);
+        window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        *self.own.borrow_mut() = Some(Own {
+            window: window.clone(),
+            _delegate: delegate,
+            returns,
+            place: usize::MAX,
+            only_full_screen: full_screen && returns,
+        });
+        let place = library::get(mtm).remove_tab(self.id);
+        if let (Some(place), Some(own)) = (place, &mut *self.own.borrow_mut()) {
+            own.place = place;
+        }
+        self.pane.removeFromSuperview();
+        self.pane.setHidden(false);
+        ui::fill(
+            &window.contentView().expect("a window has a content view"),
+            &self.pane,
+            (0.0, 0.0),
+        );
+        self.show();
+        if full_screen {
+            window.toggleFullScreen(None);
+        }
+        self.resized();
+        library::sessions_changed();
+    }
+
+    /// Moves it back to a tab.
+    pub fn move_to_tab(self: &Rc<Self>) {
+        if self.is_in_tab() {
+            return;
+        }
+        let place = self.own.borrow().as_ref().map_or(usize::MAX, |own| own.place);
+        self.pane.removeFromSuperview();
+        self.close_own();
+        library::get(self.pane.mtm()).add_tab(self, place);
+        self.show();
+        library::sessions_changed();
+    }
+
+    /// AppKit may still be using the window and its delegate.
+    fn close_own(&self) {
+        let own = self.own.take();
+        if let Some(own) = own {
+            own.window.setDelegate(None);
+            own.window.close();
+            let kept = MainOnly::new(own);
+            on_main(move || drop(kept.take()));
+        }
+    }
+
+    /// From a tab, only the desktop goes full screen, and comes back after.
+    pub fn toggle_full_screen(&self) {
+        let own = self.own.borrow().as_ref().map(|own| own.window.clone());
+        match own {
+            Some(window) => window.toggleFullScreen(None),
+            None => self.move_to_window(None, true, true),
+        }
     }
 
     /// A question on the window, which goes with the session.
@@ -238,7 +386,7 @@ impl Session {
 
     /// Says something over the desktop for a while.
     pub fn notice(&self, text: &str, details: Option<String>) {
-        self.notices.show(self.id, &self.window, text, details);
+        self.notices.show(self.id, &self.pane, text, details);
     }
 
     pub fn shares_keys(&self) -> bool {
@@ -280,20 +428,38 @@ impl Session {
         self.view.image()
     }
 
+    /// Brings it to the front.
     pub fn show(&self) {
-        self.window.makeKeyAndOrderFront(None);
-        self.window.makeFirstResponder(Some(&self.view));
+        self.reveal();
+        self.window().makeKeyAndOrderFront(None);
+        self.focus();
     }
 
+    /// Ends it, and takes away its tab or window.
     pub fn close(&self) {
-        self.window.close();
+        let Some(session) = OPEN.with_borrow_mut(|open| open.remove(&self.id)) else {
+            return;
+        };
+        self.connection.take();
+        self.stop_sharing_keys();
+        self.end_sheet();
+        self.notices.hide();
+        if self.is_in_tab() {
+            library::get(self.pane.mtm()).remove_tab(self.id);
+        }
+        self.pane.removeFromSuperview();
+        self.close_own();
+        front_changed();
+        library::sessions_changed();
+        // What closed it may be one of its views.
+        let kept = MainOnly::new(session);
+        on_main(move || drop(kept.take()));
     }
 
     fn show_name(&self) {
-        let p = self.profile.borrow();
-        self.window.setTitle(&NSString::from_str(&p.name));
-        let face = ui::image_view(self.window.mtm(), &avatar::of(&p, 16.0), 16.0);
-        self.window.tab().setAccessoryView(Some(&face));
+        if let Some(own) = &*self.own.borrow() {
+            own.window.setTitle(&NSString::from_str(&self.name()));
+        }
         library::sessions_changed();
     }
 
@@ -310,6 +476,63 @@ impl Session {
         }
     }
 
+    // -- Its page --------------------------------------------------------------
+
+    fn say_busy(&self, title: &str) {
+        let (id, p) = (self.id, self.profile());
+        let cancel: Choice = (
+            "Cancel",
+            Box::new(move || {
+                if let Some(session) = find(id) {
+                    session.close();
+                }
+            }),
+        );
+        self.page
+            .show(&avatar::of(&p, 72.0), title, &p.host_line(), true, vec![cancel]);
+    }
+
+    fn say_ended(&self, ending: &Ending) {
+        let (id, p) = (self.id, self.profile());
+        let with = |run: fn(&Session)| -> Box<dyn Fn()> {
+            Box::new(move || {
+                if let Some(session) = find(id) {
+                    run(&session);
+                }
+            })
+        };
+        let mut choices: Vec<Choice> = vec![
+            ("Reconnect", with(Session::reconnect)),
+            (
+                "Show Log",
+                with(|s| {
+                    show_log(&s.name());
+                }),
+            ),
+        ];
+        if p.path.is_some() {
+            choices.push((
+                "Edit Connection…",
+                with(|s| library::get(s.pane.mtm()).edit_from(s.profile())),
+            ));
+        }
+        // It can move between a tab and a window.
+        choices.push(("Close", with(Session::close)));
+        self.page
+            .show(&avatar::of(&p, 72.0), ending.title, &ending.message, false, choices);
+    }
+
+    pub fn reconnect(&self) {
+        if self.connection.take().is_some() {
+            self.view.release_all();
+            self.clipboard.ended();
+            self.stop_sharing_keys();
+            self.end_sheet();
+        }
+        self.focus();
+        self.connect();
+    }
+
     fn connect(&self) {
         let attempt = self.attempt.get() + 1;
         self.attempt.set(attempt);
@@ -319,8 +542,12 @@ impl Session {
         self.typed.take();
         self.picture.take();
         let p = self.profile();
-        self.status.busy(&format!("Connecting to {}…", p.name));
+        self.say_busy(&format!("Connecting to {}…", p.name));
 
+        // It has to have its size, which the desktop gets.
+        if let Some(content) = self.window().contentView() {
+            content.layoutSubtreeIfNeeded();
+        }
         let (width, height, scale) = self.wanted_size();
         self.asked.set((width, height, scale));
         let args = match args::build(&p, (width, height, scale)) {
@@ -348,7 +575,7 @@ impl Session {
     }
 
     fn on_message(&self, msg: Option<FromSession>) {
-        let mtm = self.window.mtm();
+        let mtm = self.pane.mtm();
         let id = self.id;
         match msg {
             Some(FromSession::Surface {
@@ -369,7 +596,7 @@ impl Session {
                 self.was_connected.set(true);
                 self.refused.set(false);
                 self.keep_typed();
-                self.status.hide();
+                self.page.hide();
                 self.view.sync_locks();
                 self.clipboard.connected(self);
                 // It goes on when the desktop connects again.
@@ -381,7 +608,7 @@ impl Session {
             }
             Some(FromSession::Reconnecting) => {
                 self.set_state(State::Connecting);
-                self.status.busy(&format!("Connecting to {} again…", self.name()));
+                self.say_busy(&format!("Connecting to {} again…", self.name()));
             }
             Some(FromSession::Pointer(pointer)) => self.view.set_pointer(match pointer {
                 Pointer::Arrow => None,
@@ -400,7 +627,8 @@ impl Session {
                 }
             }),
             Some(FromSession::Cert(cert)) => {
-                let sheet = prompts::certificate(mtm, &self.window, &cert, move |accept| {
+                self.reveal();
+                let sheet = prompts::certificate(mtm, &self.window(), &cert, move |accept| {
                     if let Some(session) = find(id) {
                         session.sheet.take();
                         session.cancelled.set(accept == 0);
@@ -446,7 +674,7 @@ impl Session {
     }
 
     fn tell(&self, title: &str, message: &str) {
-        ui::tell(self.window.mtm(), Some(&self.window), title, message);
+        ui::tell(self.pane.mtm(), Some(&self.window()), title, message);
     }
 
     /// The computer wants a user name and password.
@@ -499,9 +727,10 @@ impl Session {
         let (id, p) = (self.id, p.clone());
         let user = p.display_user();
         let refused = self.refused.get();
+        self.reveal();
         let sheet = prompts::sign_in(
-            self.window.mtm(),
-            &self.window,
+            self.pane.mtm(),
+            &self.window(),
             &self.name(),
             &user,
             refused,
@@ -551,7 +780,7 @@ impl Session {
     /// unlock it.
     fn ask_manager(&self, reference: String) {
         let manager = Manager::of(&reference).map_or("the password manager", Manager::name);
-        self.status.busy(&format!("Asking {manager} for the password…"));
+        self.say_busy(&format!("Asking {manager} for the password…"));
         let (id, attempt) = (self.id, self.attempt.get());
         std::thread::spawn(move || {
             let found = managers::read_login(&reference);
@@ -568,11 +797,12 @@ impl Session {
                                 p.domain = domain;
                             }
                         }
-                        session.status.busy(&format!("Connecting to {}…", p.name));
+                        session.say_busy(&format!("Connecting to {}…", p.name));
                         session.reply(&p, password);
                     }
                     Err(e) if managers::needs_proton_sign_in(&e) => {
-                        proton::sign_in(&session.window, move |ok| {
+                        session.reveal();
+                        proton::sign_in(&session.window(), move |ok| {
                             let session = find(id).filter(|s| s.attempt.get() == attempt);
                             match session {
                                 Some(session) if ok => session.ask_manager(reference.clone()),
@@ -614,7 +844,8 @@ impl Session {
                 match found {
                     Ok(login) => session.type_when_released(login, 0),
                     Err(e) if managers::needs_proton_sign_in(&e) => {
-                        proton::sign_in(&session.window, move |ok| {
+                        session.reveal();
+                        proton::sign_in(&session.window(), move |ok| {
                             if let Some(session) = find(id).filter(|_| ok) {
                                 session.type_desktop_login();
                             }
@@ -661,7 +892,7 @@ impl Session {
         });
     }
 
-    /// The session is over. With nothing to say, its window goes too.
+    /// The session is over. With nothing to say, its tab or window goes too.
     fn ended(&self, ending: Option<Ending>) {
         self.view.release_all();
         if self.connection.take().is_none() && matches!(self.state(), State::Ended(_)) {
@@ -673,13 +904,10 @@ impl Session {
         let title = ending.as_ref().map_or("Disconnected", |e| e.title);
         self.set_state(State::Ended(title.to_string()));
         self.view.set_pointer(None);
-        let sheet = self.sheet.take();
-        if let Some(sheet) = sheet {
-            self.window.endSheet(&sheet);
-        }
+        self.end_sheet();
         match ending {
-            Some(ending) => self.status.message(ending.title, &ending.message),
-            None => self.window.close(),
+            Some(ending) => self.say_ended(&ending),
+            None => self.close(),
         }
     }
 
@@ -689,7 +917,7 @@ impl Session {
         if self.drawing.get() {
             return;
         }
-        let seen = self.window.occlusionState().contains(NSWindowOcclusionState::Visible);
+        let seen = self.is_shown() && self.window().occlusionState().contains(NSWindowOcclusionState::Visible);
         let time = if seen { FRAME_TIME } else { HIDDEN_FRAME_TIME };
         let wait = self.drawn.get().and_then(|at| time.checked_sub(at.elapsed()));
         if let Some(wait) = wait {
@@ -717,17 +945,19 @@ impl Session {
     fn wanted_size(&self) -> (u32, u32, u32) {
         let size = self.view.convertSizeToBacking(self.view.bounds().size);
         let side = |v: f64| (v.round() as u32).clamp(MIN_SIDE, MAX_SIDE);
-        let scale = (self.window.backingScaleFactor() * 100.0).round() as u32;
+        let scale = (self.window().backingScaleFactor() * 100.0).round() as u32;
         (side(size.width) & !1, side(size.height), scale.clamp(100, 500))
     }
 
-    /// Asks for a desktop that fits, once the window has settled.
+    /// Asks for a desktop that fits, once the window has settled. A tab that isn't
+    /// chosen waits until it is.
     pub fn resized(&self) {
         let count = self.resizes.get().wrapping_add(1);
         self.resizes.set(count);
         let id = self.id;
         later(RESIZE_DELAY, move || {
-            let Some(session) = find(id).filter(|s| s.resizes.get() == count && s.is_connected()) else {
+            let Some(session) = find(id).filter(|s| s.resizes.get() == count && s.is_connected() && s.is_shown())
+            else {
                 return;
             };
             if !args::follows_window(&session.profile.borrow()) {
@@ -742,78 +972,8 @@ impl Session {
     }
 }
 
-/// What's shown in the middle of the window while there's no desktop.
-struct Status {
-    stack: Retained<NSStackView>,
-    title: Retained<NSTextField>,
-    message: Retained<NSTextField>,
-    buttons: Retained<NSStackView>,
-}
-
-impl Status {
-    fn new(mtm: MainThreadMarker, target: &Delegate, content: &NSView) -> Self {
-        let white = NSColor::whiteColor();
-        let title = NSTextField::labelWithString(ns_string!(""), mtm);
-        title.setFont(Some(&NSFont::boldSystemFontOfSize(20.0)));
-        title.setTextColor(Some(&white));
-        let message = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-        message.setTextColor(Some(&white.colorWithAlphaComponent(0.75)));
-        message.setAlignment(NSTextAlignment::Center);
-        message.setPreferredMaxLayoutWidth(400.0);
-        let button = |title: &NSString, action| unsafe {
-            NSButton::buttonWithTitle_target_action(title, Some(target), Some(action), mtm)
-        };
-        let log = button(ns_string!("Show Log"), sel!(showLog:));
-        let again = button(ns_string!("Reconnect"), sel!(reconnect:));
-        again.setKeyEquivalent(ns_string!("\r"));
-        let buttons = NSStackView::stackViewWithViews(&NSArray::from_slice(&[&**log as &NSView, &**again]), mtm);
-        buttons.setSpacing(8.0);
-
-        let views: [&NSView; 3] = [&title, &message, &buttons];
-        let stack = NSStackView::stackViewWithViews(&NSArray::from_slice(&views), mtm);
-        stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
-        stack.setAlignment(NSLayoutAttribute::CenterX);
-        stack.setSpacing(12.0);
-        stack.setTranslatesAutoresizingMaskIntoConstraints(false);
-        content.addSubview(&stack);
-        stack
-            .centerXAnchor()
-            .constraintEqualToAnchor(&content.centerXAnchor())
-            .setActive(true);
-        stack
-            .centerYAnchor()
-            .constraintEqualToAnchor(&content.centerYAnchor())
-            .setActive(true);
-        Self {
-            stack,
-            title,
-            message,
-            buttons,
-        }
-    }
-
-    fn set(&self, title: &str, message: &str, buttons: bool) {
-        self.title.setStringValue(&NSString::from_str(title));
-        self.message.setStringValue(&NSString::from_str(message));
-        self.message.setHidden(message.is_empty());
-        self.buttons.setHidden(!buttons);
-        self.stack.setHidden(false);
-    }
-
-    fn busy(&self, title: &str) {
-        self.set(title, "", false);
-    }
-
-    fn message(&self, title: &str, message: &str) {
-        self.set(title, message, true);
-    }
-
-    fn hide(&self) {
-        self.stack.setHidden(true);
-    }
-}
-
 define_class!(
+    /// Looks after a window of a session's own.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "PlainRDPSessionDelegate"]
@@ -823,32 +983,49 @@ define_class!(
     unsafe impl NSObjectProtocol for Delegate {}
 
     unsafe impl NSWindowDelegate for Delegate {
-        #[unsafe(method(windowWillClose:))]
-        fn will_close(&self, _: &NSNotification) {
-            let session = OPEN.with_borrow_mut(|open| open.remove(self.ivars()));
-            if let Some(session) = session {
-                session.connection.take();
-                library::sessions_changed();
-                // AppKit is still using the window and this delegate.
-                let kept = MainOnly::new(session);
-                on_main(move || drop(kept.take()));
+        /// A session from a tab goes back to one, unless it's over.
+        #[unsafe(method(windowShouldClose:))]
+        fn should_close(&self, _: &NSWindow) -> bool {
+            let id = *self.ivars();
+            on_main(move || {
+                let Some(session) = find(id) else { return };
+                let returns = session.own.borrow().as_ref().is_some_and(|own| own.returns);
+                if returns && !matches!(session.state(), State::Ended(_)) {
+                    session.move_to_tab();
+                } else {
+                    session.close();
+                }
+            });
+            false
+        }
+
+        #[unsafe(method(windowDidEnterFullScreen:))]
+        fn did_enter_full_screen(&self, _: &NSNotification) {
+            if let Some(session) = find(*self.ivars()) {
+                session.notice("Press Control-Command-F to leave full screen", None);
             }
+        }
+
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn did_exit_full_screen(&self, _: &NSNotification) {
+            let id = *self.ivars();
+            on_main(move || {
+                let Some(session) = find(id) else { return };
+                let back = session.own.borrow().as_ref().is_some_and(|own| own.only_full_screen);
+                if back {
+                    session.move_to_tab();
+                }
+            });
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
         fn did_become_key(&self, _: &NSNotification) {
-            if let Some(session) = find(*self.ivars()) {
-                session.view.sync_locks();
-                session.clipboard.arrived(&session);
-            }
+            front_changed();
         }
 
         #[unsafe(method(windowDidResignKey:))]
         fn did_resign_key(&self, _: &NSNotification) {
-            if let Some(session) = find(*self.ivars()) {
-                session.view.release_all();
-                session.clipboard.left();
-            }
+            front_left();
         }
 
         /// It's on another display.
@@ -856,23 +1033,6 @@ define_class!(
         fn did_change_backing_properties(&self, _: &NSNotification) {
             if let Some(session) = find(*self.ivars()) {
                 session.resized();
-            }
-        }
-    }
-
-    impl Delegate {
-        #[unsafe(method(reconnect:))]
-        fn reconnect(&self, _: Option<&AnyObject>) {
-            if let Some(session) = find(*self.ivars()) {
-                session.window.makeFirstResponder(Some(&session.view));
-                session.connect();
-            }
-        }
-
-        #[unsafe(method(showLog:))]
-        fn show_log(&self, _: Option<&AnyObject>) {
-            if let Some(session) = find(*self.ivars()) {
-                show_log(&session.name());
             }
         }
     }

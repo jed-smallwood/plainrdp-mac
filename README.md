@@ -30,8 +30,9 @@ plain, native app around it. There are apps for
   you copied only when you paste it there.
 - **Your connections, one click away.** Give each a picture or a colour, and
   import the `.rdp` files you have.
-- **Tabs, and an Overview.** Sessions open in the Mac's own tabs, and the Overview
-  shows them all live.
+- **Tabs, and an Overview.** Each session has a tab in the title bar, underlined in
+  its connection's colour, and the Overview shows them all live. Drag a tab out for
+  a window of its own.
 - **Passwords where they belong.** In your keychain, 1Password or Proton Pass.
 - **Your things there, if you want.** A connection can show your home folder as a
   drive, print on your printers, and use your microphone.
@@ -76,6 +77,7 @@ After an update, macOS asks for each one the first time: choose **Always Allow**
 | Control+click | Right-click |
 
 - Cmd+Q, W, H, M and comma stay the Mac's own. Control+Cmd+F is full screen.
+- In full screen there's only the desktop. Leaving it puts the session back in its tab.
 - Control+Cmd+O shows the Overview. Cmd+Shift+[ and ] go to the tab beside.
 - Option+Cmd+L types a user name and password into a login screen, if the
   connection has a desktop login.

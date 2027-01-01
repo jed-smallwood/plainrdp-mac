@@ -47,16 +47,7 @@ pub enum CertPolicy {
 }
 
 /// The avatar colours offered in the editor, as sRGB.
-pub const PALETTE: &[(&str, (f64, f64, f64))] = &[
-    ("blue", (0.20, 0.47, 0.96)),
-    ("purple", (0.56, 0.33, 0.86)),
-    ("pink", (0.91, 0.30, 0.55)),
-    ("red", (0.89, 0.27, 0.24)),
-    ("orange", (0.95, 0.55, 0.16)),
-    ("green", (0.22, 0.68, 0.36)),
-    ("teal", (0.13, 0.62, 0.66)),
-    ("graphite", (0.45, 0.47, 0.50)),
-];
+pub const PALETTE: &[&str] = &["blue", "purple", "pink", "red", "orange", "green", "teal", "graphite"];
 
 /// Where the login typed into the remote desktop's own login screen (such
 /// as GNOME's) comes from. PlainRDP types it when asked; it isn't part of
@@ -218,15 +209,23 @@ impl Profile {
         }
     }
 
+    /// Under its name in lists.
+    pub fn host_line(&self) -> String {
+        match self.display_user() {
+            user if user.is_empty() => self.host.clone(),
+            user => format!("{} · {user}", self.host),
+        }
+    }
+
     /// The palette entry for the avatar: the chosen colour, or one picked
     /// from the id (the name for a connection that has none yet).
-    pub fn palette_entry(&self) -> &'static (&'static str, (f64, f64, f64)) {
-        PALETTE.iter().find(|(n, _)| *n == self.color).unwrap_or_else(|| {
+    pub fn color_name(&self) -> &'static str {
+        PALETTE.iter().copied().find(|n| *n == self.color).unwrap_or_else(|| {
             let seed = if self.id.is_empty() { &self.name } else { &self.id };
             let hash = seed
                 .bytes()
                 .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-            &PALETTE[hash as usize % PALETTE.len()]
+            PALETTE[hash as usize % PALETTE.len()]
         })
     }
 
@@ -789,12 +788,12 @@ mod tests {
             color: "pink".into(),
             ..Default::default()
         };
-        assert_eq!(chosen.palette_entry().0, "pink");
+        assert_eq!(chosen.color_name(), "pink");
         let p = Profile {
             id: "a".into(),
             ..Default::default()
         };
-        assert_eq!(p.palette_entry().0, PALETTE[97 % PALETTE.len()].0);
+        assert_eq!(p.color_name(), PALETTE[97 % PALETTE.len()]);
     }
 
     #[test]

@@ -6,15 +6,17 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityButtonRole, NSColor, NSControlStateValueOn, NSEvent, NSFont, NSImage, NSMenu,
-    NSScrollView, NSTextField, NSView, NSWindow, NSWindowOcclusionState,
+    NSAccessibility, NSAccessibilityButtonRole, NSAppearance, NSAppearanceCustomization, NSBezelStyle, NSBox,
+    NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOn, NSEvent, NSFont, NSImage, NSMenu,
+    NSScrollView, NSTextField, NSTitlePosition, NSView, NSWindow, NSWindowOcclusionState,
 };
 use objc2_core_graphics::{CGColor, CGImage};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, ns_string};
 use objc2_quartz_core::{
     CALayer, CATransaction, kCAFilterTrilinear, kCAGravityResizeAspect, kCAGravityResizeAspectFill,
 };
@@ -28,7 +30,9 @@ const GAP: f64 = 20.0;
 const NARROWEST: f64 = 260.0;
 const WIDEST: f64 = 460.0;
 /// Under the picture, for the name.
-const CAPTION: f64 = 30.0;
+const CAPTION: f64 = 34.0;
+/// The logo's size. Its pictures are twice this.
+const LOGO: (f64, f64) = (180.0, 40.0);
 const REFRESH: Duration = Duration::from_millis(500);
 
 /// How solid the sessions are over a picture, in percent.
@@ -37,7 +41,10 @@ const OPACITIES: [u8; 4] = [100, 85, 80, 75];
 pub struct Overview {
     pub view: Retained<Backdrop>,
     grid: Retained<Grid>,
+    /// What's there without sessions.
     empty: Retained<NSView>,
+    hint: Retained<NSTextField>,
+    new: Retained<NSButton>,
     refreshing: Cell<bool>,
 }
 
@@ -49,16 +56,52 @@ impl Overview {
         scroller.setDrawsBackground(false);
         scroller.setHasVerticalScroller(true);
         scroller.setAutohidesScrollers(true);
+        // Under the sessions, so that it never covers one.
+        let logo = ui::image_view(mtm, &logo(), LOGO.0);
+        view.addSubview(&logo);
         ui::fill(&view, &scroller, (0.0, 0.0));
+        let photo = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            ns_string!("photo"),
+            Some(ns_string!("Background Picture")),
+        );
+        let button = ui::button(mtm, "", || {});
+        button.setImage(photo.as_deref());
+        button.setImagePosition(NSCellImagePosition::ImageOnly);
+        button.setBezelStyle(NSBezelStyle::Circular);
+        button.setToolTip(Some(ns_string!("Background Picture")));
+        let place = button.clone();
+        ui::on_use(&button, move || {
+            let menu = NSMenu::new(mtm);
+            super::library::fill_background_menu(&menu);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0.0, -6.0), Some(&place));
+        });
+        button.setTranslatesAutoresizingMaskIntoConstraints(false);
+        view.addSubview(&button);
+        button
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&view.trailingAnchor(), -18.0)
+            .setActive(true);
+        button
+            .bottomAnchor()
+            .constraintEqualToAnchor_constant(&view.bottomAnchor(), -18.0)
+            .setActive(true);
+        logo.trailingAnchor()
+            .constraintEqualToAnchor_constant(&button.leadingAnchor(), -14.0)
+            .setActive(true);
+        logo.centerYAnchor()
+            .constraintEqualToAnchor(&button.centerYAnchor())
+            .setActive(true);
         grid.setTranslatesAutoresizingMaskIntoConstraints(true);
         grid.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable);
         scroller.setDocumentView(Some(&grid));
 
-        let title = ui::label(mtm, "No Open Sessions");
-        title.setFont(Some(&NSFont::boldSystemFontOfSize(20.0)));
-        let hint = ui::label(mtm, "Type a computer’s name above, or double-click one in the sidebar.");
+        let hint = ui::label(mtm, "");
         hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let empty = ui::stack(mtm, true, 8.0, &[&title, &hint]);
+        let new = ui::button(mtm, "New Connection…", move || {
+            super::library::get(mtm).new_connection()
+        });
+        new.setBezelColor(Some(&NSColor::controlAccentColor()));
+        let empty = ui::stack(mtm, true, 12.0, &[&hint, &new]);
         empty.setAlignment(objc2_app_kit::NSLayoutAttribute::CenterX);
         empty.setTranslatesAutoresizingMaskIntoConstraints(false);
         view.addSubview(&empty);
@@ -75,10 +118,21 @@ impl Overview {
             view,
             grid,
             empty: empty.into_super(),
+            hint,
+            new,
             refreshing: Cell::new(false),
         });
         this.load_background();
         this
+    }
+
+    pub fn set_no_connections(&self, none: bool) {
+        self.hint.setStringValue(&ui::text(if none {
+            "No saved connections yet."
+        } else {
+            "Click a connection in the sidebar to connect. Right-click it for more."
+        }));
+        self.new.setHidden(!none);
     }
 
     /// Fills the grid again: sessions came, went or changed.
@@ -174,6 +228,23 @@ impl Overview {
         }
         ui::menu_item(menu, "Session Opacity", None).setSubmenu(Some(&choices));
     }
+}
+
+/// The logo for light or dark, whichever it's drawn in.
+fn logo() -> Retained<NSImage> {
+    let open = |png: &[u8]| NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(png));
+    let light = open(include_bytes!("../../data/logo-light.png"));
+    let dark = open(include_bytes!("../../data/logo-dark.png"));
+    let paint = RcBlock::new(move |area: NSRect| {
+        let is_dark = avatar::is_dark(&NSAppearance::currentDrawingAppearance());
+        if let Some(logo) = if is_dark { &dark } else { &light } {
+            logo.drawInRect(area);
+        }
+        Bool::YES
+    });
+    let logo = NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(LOGO.0, LOGO.1), false, &paint);
+    logo.setAccessibilityDescription(Some(ns_string!("PlainRDP")));
+    logo
 }
 
 // -- The picture behind it -----------------------------------------------------
@@ -353,9 +424,10 @@ impl Grid {
         for tile in self.ivars().borrow().iter() {
             tile.refresh();
         }
-        let seen = self
-            .window()
-            .is_some_and(|w| w.occlusionState().contains(NSWindowOcclusionState::Visible));
+        let seen = !self.isHiddenOrHasHiddenAncestor()
+            && self
+                .window()
+                .is_some_and(|w| w.occlusionState().contains(NSWindowOcclusionState::Visible));
         seen && !self.ivars().borrow().is_empty()
     }
 }
@@ -372,6 +444,7 @@ fn columns(width: f64, count: usize) -> (usize, f64) {
 struct TileParts {
     session: u32,
     picture: Retained<NSView>,
+    color: Retained<NSColor>,
     face: Retained<NSView>,
     row: Retained<NSView>,
     status: Retained<NSTextField>,
@@ -387,6 +460,13 @@ define_class!(
     unsafe impl NSObjectProtocol for Tile {}
 
     impl Tile {
+        /// Layers don't follow light and dark by themselves.
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            self.outline();
+        }
+
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -432,7 +512,6 @@ impl Tile {
             layer.setCornerRadius(8.0);
             layer.setMasksToBounds(true);
             layer.setBorderWidth(2.0);
-            layer.setBorderColor(Some(&avatar::color(p.palette_entry().1).CGColor()));
             layer.setBackgroundColor(Some(&CGColor::new_generic_gray(0.12, 1.0)));
             layer.setContentsGravity(unsafe { kCAGravityResizeAspect });
             layer.setMinificationFilter(unsafe { kCAFilterTrilinear });
@@ -444,11 +523,37 @@ impl Tile {
         name.setFont(Some(&NSFont::boldSystemFontOfSize(NSFont::systemFontSize())));
         let status = ui::label(mtm, "");
         status.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let row = ui::stack(mtm, false, 6.0, &[&small, &name, &status]);
+        let words = ui::stack(mtm, false, 6.0, &[&small, &name, &status]);
+        // Over a picture, it needs something behind it.
+        let row = NSBox::new(mtm);
+        row.setBoxType(NSBoxType::Custom);
+        row.setTitlePosition(NSTitlePosition::NoTitle);
+        row.setBorderWidth(0.0);
+        row.setCornerRadius(7.0);
+        row.setContentViewMargins(NSSize::ZERO);
+        if background().is_some() {
+            row.setFillColor(&NSColor::windowBackgroundColor().colorWithAlphaComponent(0.7));
+        }
+        let inside = row.contentView().expect("a box has a content view");
+        words.setTranslatesAutoresizingMaskIntoConstraints(false);
+        inside.addSubview(&words);
+        words
+            .leadingAnchor()
+            .constraintEqualToAnchor_constant(&inside.leadingAnchor(), 8.0)
+            .setActive(true);
+        words
+            .trailingAnchor()
+            .constraintLessThanOrEqualToAnchor_constant(&inside.trailingAnchor(), -8.0)
+            .setActive(true);
+        words
+            .centerYAnchor()
+            .constraintEqualToAnchor(&inside.centerYAnchor())
+            .setActive(true);
 
         let this = Self::alloc(mtm).set_ivars(TileParts {
             session: session.id,
             picture: picture.clone(),
+            color: avatar::color(p.color_name()),
             face: face.clone().into_super().into_super(),
             row: row.clone().into_super(),
             status,
@@ -472,15 +577,29 @@ impl Tile {
             .constraintEqualToAnchor_constant(&this.centerYAnchor(), -CAPTION / 2.0)
             .setActive(true);
         row.leadingAnchor()
-            .constraintEqualToAnchor_constant(&this.leadingAnchor(), 4.0)
+            .constraintEqualToAnchor(&this.leadingAnchor())
             .setActive(true);
         row.trailingAnchor()
-            .constraintLessThanOrEqualToAnchor_constant(&this.trailingAnchor(), -4.0)
+            .constraintEqualToAnchor(&this.trailingAnchor())
+            .setActive(true);
+        row.heightAnchor()
+            .constraintEqualToConstant(CAPTION - 6.0)
             .setActive(true);
         row.bottomAnchor()
             .constraintEqualToAnchor(&this.bottomAnchor())
             .setActive(true);
+        this.outline();
         this
+    }
+
+    fn outline(&self) {
+        let (picture, color) = (self.ivars().picture.clone(), self.ivars().color.clone());
+        let paint = RcBlock::new(move || {
+            if let Some(layer) = picture.layer() {
+                layer.setBorderColor(Some(&color.CGColor()));
+            }
+        });
+        self.effectiveAppearance().performAsCurrentDrawingAppearance(&paint);
     }
 
     fn menu(&self) -> Option<Retained<NSMenu>> {

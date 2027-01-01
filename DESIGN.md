@@ -20,6 +20,13 @@ shortcuts, trackpad, full screen and Keychain.
   mistakes show up in `cargo check` on Linux. The cost: forms take more code than
   in SwiftUI, and calling AppKit takes some `unsafe`. What only SwiftUI can do,
   such as desktop widgets, would need some Swift.
+- **One window, like the Linux app.** The sidebar stays beside the sessions, whose
+  tabs are in the title bar, each with a line in its connection's colour. AppKit's
+  own window tabs can't share a sidebar or have such a line, so these are drawn by
+  the app (`tabs.rs`). A tab can become a window of its own and come back, and full
+  screen shows only the desktop.
+- **System colours.** Avatars, lines and buttons use the Mac's own colours, which
+  follow light, dark and the accent colour. The names in the files are Linux's.
 - **Mac habits win.** Where the Mac and the remote computer disagree, the user's
   hands are on a Mac: copy is Cmd+C. See [Keyboard](#keyboard).
 - **Each session is its own process**, as on Linux, so a crash in FreeRDP ends
@@ -58,12 +65,12 @@ shortcuts, trackpad, full screen and Keychain.
 | Sharing SSH keys; its window side | `src/sshkeys/`, `src/app/keys.rs` | Linux's |
 | Pictures from Windows' clipboard | `src/dib.rs`, `picture.rs` | Android's |
 | Menus, and starting up | `src/app/mod.rs` | New |
-| The main window and the Overview | `src/app/library.rs`, `overview.rs` | New, after Linux's |
+| The main window, its tabs and the Overview | `src/app/library.rs`, `tabs.rs`, `overview.rs` | New, after Linux's |
 | Editing a connection | `src/app/editor.rs` | New, after Linux's |
 | Keychain; the clipboard | `src/app/keychain.rs`, `clipboard.rs` | New |
 | A computer to test with | `native/test-server.c`, `tests/` | New |
 | The app's end of a session's process | `src/app/connection.rs` | Linux's `session.rs` |
-| A session's window; its questions | `src/app/window.rs`, `prompts.rs` | New |
+| A session, in a tab or window; its page and questions | `src/app/window.rs`, `page.rs`, `prompts.rs` | New |
 | A session's screen, keys and mouse | `src/app/view.rs`, an `NSView` | New |
 | The `.app` bundle | `packaging/` | New |
 
