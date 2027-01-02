@@ -5,7 +5,8 @@
  *   test-server PORT CERTIFICATE KEY
  *
  * Ctrl+C copies "Hello from the computer", Ctrl+F copies a file and a folder with
- * a file, and Ctrl+V pastes text or files. Clicks leave a mark. */
+ * a file, and Ctrl+V pastes text or files. Clicks leave a mark. The desktop follows
+ * the app's displays, each with a picture of its own. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,11 +14,14 @@
 
 #include <freerdp/channels/channels.h>
 #include <freerdp/channels/cliprdr.h>
+#include <freerdp/channels/disp.h>
+#include <freerdp/channels/drdynvc.h>
 #include <freerdp/channels/wtsvc.h>
 #include <freerdp/codec/color.h>
 #include <freerdp/freerdp.h>
 #include <freerdp/listener.h>
 #include <freerdp/server/cliprdr.h>
+#include <freerdp/server/disp.h>
 #include <freerdp/utils/cliprdr_utils.h>
 #include <winpr/crt.h>
 #include <winpr/ssl.h>
@@ -40,6 +44,16 @@ typedef struct
 	CliprdrServerContext* clip;
 	BOOL active, ctrl;
 	UINT32 app_files; /* the app's format for files, if it offers some */
+	DispServerContext* disp;
+	BOOL disp_open;
+	/* The displays, from the desktop's top left corner. */
+	RECTANGLE_16 displays[16];
+	UINT32 display_count;
+	/* The same, of a layout that came on the channel's thread. Hold lock. */
+	CRITICAL_SECTION lock;
+	HANDLE laid_out;
+	RECTANGLE_16 next[16];
+	UINT32 next_count;
 } Peer;
 
 /* -- Picture ---------------------------------------------------------------- */
@@ -78,20 +92,24 @@ static BOOL send_area(rdpContext* context, UINT32 left, UINT32 top, UINT32 width
 
 static BOOL draw(rdpContext* context)
 {
-	const UINT32 w = freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopWidth);
-	const UINT32 h = freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopHeight);
+	const Peer* peer = (const Peer*)context;
 	BYTE tile[TILE * TILE * 4];
-	for (UINT32 top = 0; top < h; top += TILE)
+	for (UINT32 i = 0; i < peer->display_count; i++)
 	{
-		for (UINT32 left = 0; left < w; left += TILE)
+		const RECTANGLE_16* d = &peer->displays[i];
+		const UINT32 w = d->right - d->left, h = d->bottom - d->top;
+		for (UINT32 top = 0; top < h; top += TILE)
 		{
-			const UINT32 tw = MIN(TILE, w - left), th = MIN(TILE, h - top);
-			/* Raw pictures go from the bottom up. */
-			for (UINT32 y = 0; y < th; y++)
-				for (UINT32 x = 0; x < tw; x++)
-					pixel(&tile[((th - 1 - y) * tw + x) * 4], left + x, top + y, w, h);
-			if (!send_area(context, left, top, tw, th, tile))
-				return FALSE;
+			for (UINT32 left = 0; left < w; left += TILE)
+			{
+				const UINT32 tw = MIN(TILE, w - left), th = MIN(TILE, h - top);
+				/* Raw pictures go from the bottom up. */
+				for (UINT32 y = 0; y < th; y++)
+					for (UINT32 x = 0; x < tw; x++)
+						pixel(&tile[((th - 1 - y) * tw + x) * 4], left + x, top + y, w, h);
+				if (!send_area(context, d->left + left, d->top + top, tw, th, tile))
+					return FALSE;
+			}
 		}
 	}
 	return TRUE;
@@ -369,14 +387,88 @@ static BOOL on_locks(rdpInput* input, UINT32 flags)
 	return TRUE;
 }
 
+/* -- Displays --------------------------------------------------------------- */
+
+static UINT on_layout(DispServerContext* disp, const DISPLAY_CONTROL_MONITOR_LAYOUT_PDU* pdu)
+{
+	Peer* peer = (Peer*)disp->custom;
+	const UINT32 count = MIN(pdu->NumMonitors, ARRAYSIZE(peer->next));
+	INT32 left = 0, top = 0;
+	printf("layout");
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const DISPLAY_CONTROL_MONITOR_LAYOUT* m = &pdu->Monitors[i];
+		left = MIN(left, m->Left);
+		top = MIN(top, m->Top);
+		printf(" %ux%u%+d%+d@%u%s", m->Width, m->Height, m->Left, m->Top, m->DesktopScaleFactor,
+		       m->Flags & DISPLAY_CONTROL_MONITOR_PRIMARY ? "*" : "");
+	}
+	SAY("%s", "");
+	EnterCriticalSection(&peer->lock);
+	for (UINT32 i = 0; i < count; i++)
+	{
+		const DISPLAY_CONTROL_MONITOR_LAYOUT* m = &pdu->Monitors[i];
+		peer->next[i].left = (UINT16)(m->Left - left);
+		peer->next[i].top = (UINT16)(m->Top - top);
+		peer->next[i].right = (UINT16)(m->Left - left + (INT32)m->Width);
+		peer->next[i].bottom = (UINT16)(m->Top - top + (INT32)m->Height);
+	}
+	peer->next_count = count;
+	LeaveCriticalSection(&peer->lock);
+	(void)SetEvent(peer->laid_out);
+	return CHANNEL_RC_OK;
+}
+
+static BOOL disp_start(Peer* peer)
+{
+	peer->disp_open = TRUE;
+	peer->disp = disp_server_context_new(peer->vcm);
+	if (!peer->disp)
+		return FALSE;
+	peer->disp->custom = peer;
+	peer->disp->rdpcontext = &peer->context;
+	peer->disp->MaxNumMonitors = ARRAYSIZE(peer->next);
+	peer->disp->MaxMonitorAreaFactorA = 8192;
+	peer->disp->MaxMonitorAreaFactorB = 8192;
+	peer->disp->DispMonitorLayout = on_layout;
+	return peer->disp->Open(peer->disp) == CHANNEL_RC_OK &&
+	       peer->disp->DisplayControlCaps(peer->disp) == CHANNEL_RC_OK;
+}
+
+/* Gives the desktop the size of the layout that came. */
+static BOOL follow_layout(Peer* peer)
+{
+	rdpSettings* s = peer->context.settings;
+	UINT32 w = 0, h = 0;
+	(void)ResetEvent(peer->laid_out);
+	EnterCriticalSection(&peer->lock);
+	memcpy(peer->displays, peer->next, sizeof(peer->displays));
+	peer->display_count = peer->next_count;
+	LeaveCriticalSection(&peer->lock);
+	for (UINT32 i = 0; i < peer->display_count; i++)
+	{
+		w = MAX(w, peer->displays[i].right);
+		h = MAX(h, peer->displays[i].bottom);
+	}
+	if (w == freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth) &&
+	    h == freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight))
+		return draw(&peer->context);
+	/* It's drawn once the app is active again. */
+	return freerdp_settings_set_uint32(s, FreeRDP_DesktopWidth, w) &&
+	       freerdp_settings_set_uint32(s, FreeRDP_DesktopHeight, h) &&
+	       peer->context.update->DesktopResize(&peer->context);
+}
+
 /* -- Connection ------------------------------------------------------------- */
 
 static BOOL context_new(freerdp_peer* client, rdpContext* context)
 {
 	(void)client;
 	Peer* peer = (Peer*)context;
+	InitializeCriticalSection(&peer->lock);
+	peer->laid_out = CreateEvent(NULL, TRUE, FALSE, NULL);
 	peer->vcm = WTSOpenServerA((LPSTR)context);
-	return peer->vcm && peer->vcm != INVALID_HANDLE_VALUE;
+	return peer->laid_out && peer->vcm && peer->vcm != INVALID_HANDLE_VALUE;
 }
 
 static void context_free(freerdp_peer* client, rdpContext* context)
@@ -388,12 +480,20 @@ static void context_free(freerdp_peer* client, rdpContext* context)
 		(void)peer->clip->Stop(peer->clip);
 		cliprdr_server_context_free(peer->clip);
 	}
+	if (peer->disp)
+	{
+		(void)peer->disp->Close(peer->disp);
+		disp_server_context_free(peer->disp);
+	}
 	WTSCloseServer(peer->vcm);
+	(void)CloseHandle(peer->laid_out);
+	DeleteCriticalSection(&peer->lock);
 }
 
 static BOOL post_connect(freerdp_peer* client)
 {
 	const rdpSettings* s = client->context->settings;
+	Peer* peer = (Peer*)client->context;
 	const char* user = freerdp_settings_get_string(s, FreeRDP_Username);
 	const char* domain = freerdp_settings_get_string(s, FreeRDP_Domain);
 	const char* password = freerdp_settings_get_string(s, FreeRDP_Password);
@@ -404,6 +504,38 @@ static BOOL post_connect(freerdp_peer* client)
 	    freerdp_settings_get_uint32(s, FreeRDP_DesktopScaleFactor), user ? user : "",
 	    domain ? domain : "",
 	    password && strcmp(password, "secret") == 0 ? "right" : "wrong");
+	/* The displays it started with. */
+	const UINT32 count =
+	    MIN(freerdp_settings_get_uint32(s, FreeRDP_MonitorCount), ARRAYSIZE(peer->displays));
+	INT32 left = 0, top = 0;
+	for (int pass = 0; count > 1 && pass < 2; pass++)
+	{
+		for (UINT32 i = 0; i < count; i++)
+		{
+			const rdpMonitor* m =
+			    freerdp_settings_get_pointer_array(s, FreeRDP_MonitorDefArray, i);
+			if (pass == 0)
+			{
+				left = MIN(left, m->x);
+				top = MIN(top, m->y);
+				printf("%s%dx%d%+d%+d@%u%s", i ? " " : "started on ", m->width, m->height, m->x,
+				       m->y, m->attributes.desktopScaleFactor, m->is_primary ? "*" : "");
+				continue;
+			}
+			peer->displays[i].left = (UINT16)(m->x - left);
+			peer->displays[i].top = (UINT16)(m->y - top);
+			peer->displays[i].right = (UINT16)(m->x - left + m->width);
+			peer->displays[i].bottom = (UINT16)(m->y - top + m->height);
+		}
+		if (pass == 0)
+			SAY("%s", "");
+	}
+	peer->display_count = count > 1 ? count : 1;
+	if (count <= 1)
+	{
+		peer->displays[0].right = (UINT16)freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth);
+		peer->displays[0].bottom = (UINT16)freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight);
+	}
 	return TRUE;
 }
 
@@ -434,6 +566,7 @@ static BOOL set_up(freerdp_peer* client)
 	    !freerdp_settings_set_bool(s, FreeRDP_NlaSecurity, FALSE) ||
 	    !freerdp_settings_set_bool(s, FreeRDP_ExtSecurity, FALSE) ||
 	    !freerdp_settings_set_uint32(s, FreeRDP_ColorDepth, 32) ||
+	    !freerdp_settings_set_bool(s, FreeRDP_SupportDynamicChannels, TRUE) ||
 	    !freerdp_settings_set_uint32(s, FreeRDP_MultifragMaxRequestSize, 0xFFFFFF))
 		return FALSE;
 	client->PostConnect = post_connect;
@@ -460,9 +593,19 @@ static DWORD WINAPI serve(LPVOID arg)
 			if (count == 0)
 				break;
 			handles[count++] = WTSVirtualChannelManagerGetEventHandle(peer->vcm);
+			handles[count++] = peer->laid_out;
 			if (WaitForMultipleObjects(count, handles, FALSE, INFINITE) == WAIT_FAILED ||
 			    !client->CheckFileDescriptor(client) ||
-			    !WTSVirtualChannelManagerCheckFileDescriptor(peer->vcm))
+			    /* Too early, and it never gets dynamic channels. */
+			    !WTSVirtualChannelManagerCheckFileDescriptorEx(peer->vcm, peer->active))
+				break;
+			if (peer->active && !peer->disp_open &&
+			    WTSVirtualChannelManagerIsChannelJoined(peer->vcm, DRDYNVC_SVC_CHANNEL_NAME) &&
+			    WTSVirtualChannelManagerGetDrdynvcState(peer->vcm) == DRDYNVC_STATE_READY &&
+			    !disp_start(peer))
+				SAY("display control didn't start");
+			if (peer->active && WaitForSingleObject(peer->laid_out, 0) == WAIT_OBJECT_0 &&
+			    !follow_layout(peer))
 				break;
 		}
 		SAY("disconnected");

@@ -247,8 +247,12 @@ pub fn open(
         ),
         mode: ui::popup(
             mtm,
-            &["Window", "Full Screen"],
-            (p.screen != ScreenMode::Window) as usize,
+            &["Window", "Full Screen", "Full Screen on All Displays"],
+            match p.screen {
+                ScreenMode::Window => 0,
+                ScreenMode::Fullscreen => 1,
+                ScreenMode::AllMonitors => 2,
+            },
         ),
         in_tab: checkbox(mtm, "Open in a tab with other sessions", !p.separate_window),
         size: ui::popup(mtm, &size_names, chosen_size),
@@ -585,7 +589,9 @@ impl Editor {
             self.set_example(&self.desktop);
         }
         self.in_tab.setEnabled(index(&self.mode) == 0);
-        self.dynamic.setEnabled(index(&self.size) == 0);
+        self.size.setEnabled(index(&self.mode) != 2);
+        self.dynamic
+            .setEnabled(index(&self.size) == 0 || index(&self.mode) == 2);
     }
 
     fn set_example(&self, source: &Source) {
@@ -694,14 +700,13 @@ impl Editor {
         p.name = self.wanted_name();
         p.set_user(&value(&self.user));
         p.color = self.color.borrow().clone();
-        p.screen = match (index(&self.mode), p.screen) {
-            (0, _) => ScreenMode::Window,
-            // The Mac has no such choice, but the Linux app does.
-            (_, ScreenMode::AllMonitors) => ScreenMode::AllMonitors,
-            _ => ScreenMode::Fullscreen,
-        };
+        p.screen = [ScreenMode::Window, ScreenMode::Fullscreen, ScreenMode::AllMonitors][index(&self.mode).min(2)];
         p.separate_window = !is_on(&self.in_tab);
         p.size = self.sizes.get(index(&self.size)).copied().flatten();
+        if p.screen == ScreenMode::AllMonitors {
+            // It has to have the displays' sizes.
+            p.size = None;
+        }
         p.dynamic_resolution = is_on(&self.dynamic);
         p.color_depth = [32, 24, 16][index(&self.depth).min(2)];
         p.audio = [Audio::Local, Audio::Remote, Audio::Off][index(&self.audio).min(2)];

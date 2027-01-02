@@ -12,6 +12,9 @@ pub enum ToSession {
     /// First message: FreeRDP's arguments, without argv[0].
     Start {
         args: Vec<String>,
+        /// What the desktop is on, if that's several displays.
+        #[serde(default)]
+        displays: Vec<Display>,
     },
     /// A Mac virtual key code.
     Key {
@@ -30,11 +33,9 @@ pub enum ToSession {
         y: u16,
         ext: bool,
     },
-    /// In pixels, and the scale in percent.
-    Resize {
-        width: u32,
-        height: u32,
-        scale: u32,
+    /// The displays that the desktop is to be on. A window is one too.
+    LayOut {
+        displays: Vec<Display>,
     },
     /// Answer to `Cert`: 1 accept and remember, 2 accept once, 0 refuse.
     CertReply {
@@ -119,6 +120,18 @@ pub enum FromSession {
     },
     /// The arguments were refused before connecting.
     BadArgs,
+}
+
+/// A place for the desktop, in pixels. The primary one is at 0, 0. The scale is in
+/// percent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Display {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: u32,
+    pub primary: bool,
 }
 
 /// What's on a clipboard.

@@ -328,3 +328,61 @@ fn shows_and_controls_a_desktop() {
     computer.expect("disconnected");
     assert!(wait(&mut child, Duration::from_secs(8)).success());
 }
+
+#[test]
+fn a_desktop_on_two_displays() {
+    let mut computer = Computer::start();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_plainrdp"))
+        .arg("--session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let _limit = no_longer_than(Duration::from_secs(40), child.id());
+    let display = |x: i32, y: i32, width: u32, height: u32, scale: u32, primary: bool| {
+        format!(r#"{{"x":{x},"y":{y},"width":{width},"height":{height},"scale":{scale},"primary":{primary}}}"#)
+    };
+    let (main, left) = (
+        display(0, 0, 1000, 700, 200, true),
+        display(-800, 100, 800, 600, 100, false),
+    );
+    writeln!(
+        stdin,
+        r#"{{"t":"Start","args":["/v:127.0.0.1:{}","/size:1800x700","+dynamic-resolution","/gfx","/cert:ignore"],"displays":[{main},{left}]}}"#,
+        computer.port
+    )
+    .unwrap();
+    message(&mut stdout, "Auth");
+    writeln!(
+        stdin,
+        r#"{{"t":"AuthReply","ok":true,"username":"me","password":"secret","domain":""}}"#
+    )
+    .unwrap();
+    assert_eq!(
+        computer.expect("started on"),
+        "started on 1000x700+0+0@200* 800x600-800+100@100"
+    );
+    let size = |surface: serde_json::Value| (surface["width"].as_u64(), surface["height"].as_u64());
+    assert_eq!(size(message(&mut stdout, "Surface")), (Some(1800), Some(700)));
+
+    // One is taken away, and a bigger one comes.
+    for (displays, said, wanted) in [
+        (main.clone(), "layout 1000x700+0+0@200*", (1000, 700)),
+        (
+            format!("{main},{}", display(1000, -200, 1200, 900, 100, false)),
+            "layout 1000x700+0+0@200* 1200x900+1000-200@100",
+            (2200, 900),
+        ),
+    ] {
+        writeln!(stdin, r#"{{"t":"LayOut","displays":[{displays}]}}"#).unwrap();
+        assert_eq!(computer.expect("layout"), said);
+        assert_eq!(size(message(&mut stdout, "Surface")), (Some(wanted.0), Some(wanted.1)));
+    }
+    // On the one on the right.
+    writeln!(stdin, r#"{{"t":"Mouse","flags":36864,"x":2100,"y":850,"ext":false}}"#).unwrap();
+    assert_eq!(computer.expect("button"), "button 9000 2100 850");
+    writeln!(stdin, r#"{{"t":"Disconnect"}}"#).unwrap();
+    assert!(wait(&mut child, Duration::from_secs(8)).success());
+}

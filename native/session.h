@@ -51,11 +51,26 @@ typedef struct
 
 typedef struct PrContext PrContext;
 
+/* A display that the desktop is on, in pixels. The primary one is at 0, 0, so
+ * others can be at negative places. scale is in percent. */
+typedef struct
+{
+	int32_t x, y;
+	uint32_t width, height, scale;
+	int32_t primary;
+} PrDisplay;
+
+#define PR_MAX_DISPLAYS 16
+
 /* Parses FreeRDP command-line style arguments (argv[0] is ignored). video is
  * whether to offer H.264. Returns NULL if they're invalid. */
 PrContext* pr_new(int argc, char** argv, int video, const PrCallbacks* cb);
 /* Not while pr_run is running. */
 void pr_free(PrContext* pc);
+
+/* Starts with a desktop on several displays, for servers that can't change it
+ * later. Before pr_run. */
+int pr_start_on(PrContext* pc, const PrDisplay* displays, size_t count);
 
 /* Connects and runs until the session ends. Returns FreeRDP's last error
  * code (0 for a normal end); see pr_error_info for the server's reason. */
@@ -66,8 +81,9 @@ const char* pr_error_info_name(uint32_t code);
 
 /* These may be called from any thread until pr_free. */
 void pr_stop(PrContext* pc);
-/* Asks the server to resize the desktop. scale is in percent. */
-void pr_resize(PrContext* pc, uint32_t width, uint32_t height, uint32_t scale);
+/* Asks the server to lay the desktop out on these displays. A server that can't
+ * have as many gets only the primary one. */
+void pr_lay_out(PrContext* pc, const PrDisplay* displays, size_t count);
 
 /* The app's clipboard changed: what it holds now. */
 void pr_offer_clip(PrContext* pc, int has_text, int has_picture, int has_files);

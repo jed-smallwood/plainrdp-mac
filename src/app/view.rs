@@ -7,7 +7,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSCursor, NSEvent, NSEventModifierFlags, NSImage, NSMenuItem, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSControlStateValueOff, NSControlStateValueOn, NSCursor, NSEvent, NSEventModifierFlags, NSImage, NSMenuItem,
+    NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
 use objc2_core_foundation::{CFData, CFRetained};
 use objc2_core_graphics::{
@@ -18,6 +19,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
 use objc2_quartz_core::{CALayer, CATransaction, kCAGravityResizeAspect};
 
 use super::window::{Session, State};
+use crate::displays::Area;
 use crate::frame::Reader;
 use crate::ipc::ToSession;
 use crate::keys::{self, Key, Keyboard};
@@ -46,21 +48,26 @@ const NOTCH: f64 = 120.0;
 /// What a point of trackpad scrolling is worth.
 const PER_POINT: f64 = 4.0;
 
+/// What the user is doing, which goes on from one display to the next.
 #[derive(Default)]
-pub struct Ivars {
-    session: RefCell<Weak<Session>>,
+struct Hands {
     keyboard: RefCell<Keyboard>,
-    /// What's shown, for the Overview.
-    image: RefCell<Option<CFRetained<CGImage>>>,
-    /// The desktop's size.
-    desktop: Cell<(u32, u32)>,
-    cursor: RefCell<Option<Retained<NSCursor>>>,
-    tracking: RefCell<Option<Retained<NSTrackingArea>>>,
     /// Parts of a wheel step not sent yet.
     scrolled: Cell<(f64, f64)>,
     /// The left button is down as the right one.
     left_is_right: Cell<bool>,
     caps_lock: Cell<bool>,
+}
+
+#[derive(Default)]
+pub struct Ivars {
+    session: RefCell<Weak<Session>>,
+    /// Shared by the session's views.
+    hands: RefCell<Rc<Hands>>,
+    /// The part of the desktop that's here.
+    part: Cell<Area>,
+    cursor: RefCell<Option<Retained<NSCursor>>>,
+    tracking: RefCell<Option<Retained<NSTrackingArea>>>,
 }
 
 define_class!(
@@ -84,6 +91,12 @@ define_class!(
         fn resign_first_responder(&self) -> bool {
             self.release_all();
             unsafe { msg_send![super(self), resignFirstResponder] }
+        }
+
+        /// On all displays, a click in any window is for the desktop.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool {
+            self.session().is_some_and(|s| s.is_everywhere())
         }
 
         /// Counts from the top, as the desktop does.
@@ -113,7 +126,7 @@ define_class!(
                     NSTrackingArea::alloc(),
                     NSRect::ZERO,
                     NSTrackingAreaOptions::MouseMoved
-                        | NSTrackingAreaOptions::ActiveInKeyWindow
+                        | NSTrackingAreaOptions::ActiveInActiveApp
                         | NSTrackingAreaOptions::InVisibleRect,
                     Some(self),
                     None,
@@ -143,16 +156,16 @@ define_class!(
 
         #[unsafe(method(keyUp:))]
         fn on_key_up(&self, event: &NSEvent) {
-            let keys = self.ivars().keyboard.borrow_mut().key_up(on_ansi(event.keyCode()));
+            let keys = self.hands().keyboard.borrow_mut().key_up(on_ansi(event.keyCode()));
             self.send_keys(keys);
         }
 
         #[unsafe(method(flagsChanged:))]
         fn on_flags_changed(&self, event: &NSEvent) {
             let flags = event.modifierFlags();
-            let keys = self.ivars().keyboard.borrow_mut().modifiers(flags.0 as u64);
+            let keys = self.hands().keyboard.borrow_mut().modifiers(flags.0 as u64);
             self.send_keys(keys);
-            if flags.contains(NSEventModifierFlags::CapsLock) != self.ivars().caps_lock.get() {
+            if flags.contains(NSEventModifierFlags::CapsLock) != self.hands().caps_lock.get() {
                 self.sync_locks();
             }
         }
@@ -160,21 +173,21 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn on_mouse_down(&self, event: &NSEvent) {
             let (keys, right) = self
-                .ivars()
+                .hands()
                 .keyboard
                 .borrow_mut()
                 .before_click(event.modifierFlags().0 as u64);
             self.send_keys(keys);
-            self.ivars().left_is_right.set(right);
+            self.hands().left_is_right.set(right);
             self.mouse(event, DOWN | if right { RIGHT } else { LEFT }, false);
         }
 
         #[unsafe(method(mouseUp:))]
         fn on_mouse_up(&self, event: &NSEvent) {
-            let right = self.ivars().left_is_right.take();
+            let right = self.hands().left_is_right.take();
             self.mouse(event, if right { RIGHT } else { LEFT }, false);
             let keys = self
-                .ivars()
+                .hands()
                 .keyboard
                 .borrow_mut()
                 .after_click(event.modifierFlags().0 as u64);
@@ -203,7 +216,9 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn on_mouse_moved(&self, event: &NSEvent) {
-            self.mouse(event, MOVE, false);
+            if self.takes_mouse() {
+                self.mouse(event, MOVE, false);
+            }
         }
 
         #[unsafe(method(mouseDragged:))]
@@ -239,13 +254,13 @@ define_class!(
     impl DesktopView {
         #[unsafe(method(sendCtrlAltDel:))]
         fn send_ctrl_alt_del(&self, _: Option<&AnyObject>) {
-            let keys = self.ivars().keyboard.borrow_mut().ctrl_alt_del();
+            let keys = self.hands().keyboard.borrow_mut().ctrl_alt_del();
             self.send_keys(keys);
         }
 
         #[unsafe(method(pressWindowsKey:))]
         fn press_windows_key(&self, _: Option<&AnyObject>) {
-            let keys = self.ivars().keyboard.borrow_mut().windows_key();
+            let keys = self.hands().keyboard.borrow_mut().windows_key();
             self.send_keys(keys);
         }
 
@@ -261,6 +276,13 @@ define_class!(
         fn toggle_full_screen(&self, _: Option<&AnyObject>) {
             if let Some(session) = self.session() {
                 session.toggle_full_screen();
+            }
+        }
+
+        #[unsafe(method(toggleAllDisplays:))]
+        fn toggle_all_displays(&self, _: Option<&AnyObject>) {
+            if let Some(session) = self.session() {
+                session.toggle_everywhere();
             }
         }
 
@@ -320,6 +342,17 @@ impl DesktopView {
         *self.ivars().session.borrow_mut() = Rc::downgrade(session);
     }
 
+    /// Shows another part of the same session as a view.
+    pub fn join(&self, other: &Self) {
+        *self.ivars().session.borrow_mut() = other.ivars().session.borrow().clone();
+        *self.ivars().hands.borrow_mut() = other.hands();
+        *self.ivars().cursor.borrow_mut() = other.ivars().cursor.borrow().clone();
+    }
+
+    fn hands(&self) -> Rc<Hands> {
+        self.ivars().hands.borrow().clone()
+    }
+
     fn session(&self) -> Option<Rc<Session>> {
         self.ivars().session.borrow().upgrade()
     }
@@ -343,6 +376,15 @@ impl DesktopView {
                 });
                 true
             }
+            Some(a) if a == sel!(toggleAllDisplays:) => {
+                let on = session.is_everywhere();
+                item.setState(if on {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                on || session.can_be_everywhere()
+            }
             Some(a) if a == sel!(sendCtrlAltDel:) || a == sel!(pressWindowsKey:) => session.is_connected(),
             _ => true,
         }
@@ -350,29 +392,32 @@ impl DesktopView {
 
     // -- Picture ---------------------------------------------------------------
 
-    /// Shows what the session has drawn.
-    pub fn show(&self, picture: &Reader) {
-        let Some(image) = image(picture) else { return };
-        if self.ivars().desktop.replace((picture.width, picture.height)) != (picture.width, picture.height) {
+    /// Shows a part of the desktop, or nothing.
+    pub fn show(&self, picture: Option<(&CGImage, Area)>) {
+        let part = picture.map_or(Area::default(), |(_, part)| part);
+        if self.ivars().part.replace(part) != part {
             self.reset_cursor();
         }
+        let image = picture.and_then(|(image, part)| {
+            let (x, y) = (part.x as f64, part.y as f64);
+            let size = NSSize::new(part.width as f64, part.height as f64);
+            // It shares the pixels of the whole one.
+            CGImage::with_image_in_rect(Some(image), NSRect::new(NSPoint::new(x, y), size))
+        });
         let Some(layer) = self.layer() else { return };
         // Without the fade between one picture and the next.
         CATransaction::begin();
         CATransaction::setDisableActions(true);
-        let contents: &AnyObject = (*image).as_ref();
-        unsafe { layer.setContents(Some(contents)) };
+        let contents: Option<&AnyObject> = image.as_ref().map(|i| (**i).as_ref());
+        unsafe { layer.setContents(contents) };
         CATransaction::commit();
-        *self.ivars().image.borrow_mut() = Some(image);
-    }
-
-    pub fn image(&self) -> Option<CFRetained<CGImage>> {
-        self.ivars().image.borrow().clone()
     }
 
     /// Where the desktop is in the view, and how many points a pixel takes.
     fn placement(&self) -> Option<(NSPoint, f64)> {
-        let (w, h) = self.ivars().desktop.get();
+        let Area {
+            width: w, height: h, ..
+        } = self.ivars().part.get();
         let size = self.bounds().size;
         if w == 0 || h == 0 || size.width <= 0.0 || size.height <= 0.0 {
             return None;
@@ -388,11 +433,11 @@ impl DesktopView {
     // -- Pointer ---------------------------------------------------------------
 
     /// None is the usual arrow. The shape is BGRA, not premultiplied.
-    pub fn set_pointer(&self, shape: Option<(u32, u32, u32, u32, Vec<u8>)>) {
+    pub fn set_pointer(&self, shape: Option<&(u32, u32, u32, u32, Vec<u8>)>) {
         let scale = self.placement().map_or(1.0, |(_, scale)| scale);
-        let cursor = shape.and_then(|(width, height, x, y, pixels)| {
+        let cursor = shape.and_then(|&(width, height, x, y, ref pixels)| {
             let alpha = CGBitmapInfo(CGImageAlphaInfo::First.0 | CGImageByteOrderInfo::Order32Little.0);
-            let image = make_image(&pixels, width, height, width * 4, alpha)?;
+            let image = make_image(pixels, width, height, width * 4, alpha)?;
             let size = NSSize::new(width as f64 * scale, height as f64 * scale);
             let image = NSImage::initWithCGImage_size(NSImage::alloc(), &image, size);
             let spot = NSPoint::new(x.min(width - 1) as f64 * scale, y.min(height - 1) as f64 * scale);
@@ -452,7 +497,7 @@ impl DesktopView {
         }
         let flags = event.modifierFlags().0 as u64;
         let keys = self
-            .ivars()
+            .hands()
             .keyboard
             .borrow_mut()
             .key_down(on_ansi(event.keyCode()), event.isARepeat(), flags);
@@ -461,32 +506,63 @@ impl DesktopView {
 
     /// Lets go of every key, so that none sticks while the user is elsewhere.
     pub fn release_all(&self) {
-        let keys = self.ivars().keyboard.borrow_mut().release_all();
+        let keys = self.hands().keyboard.borrow_mut().release_all();
         self.send_keys(keys);
     }
 
     /// Mac keypads have no Num Lock: they always type digits.
     pub fn sync_locks(&self) {
         let caps = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::CapsLock);
-        self.ivars().caps_lock.set(caps);
+        self.hands().caps_lock.set(caps);
         self.send(&ToSession::Locks {
             flags: SYNC_NUM_LOCK | if caps { SYNC_CAPS_LOCK } else { 0 },
         });
     }
 
+    /// Whether moving the mouse here is for the session. Its windows on other
+    /// displays take the keyboard along with the mouse, as they're one desktop.
+    fn takes_mouse(&self) -> bool {
+        let Some(window) = self.window() else { return false };
+        if window.isKeyWindow() {
+            return true;
+        }
+        let takes = self.session().is_some_and(|s| s.is_everywhere() && s.is_in_front());
+        if takes {
+            window.makeKeyWindow();
+        }
+        takes
+    }
+
     fn mouse(&self, event: &NSEvent, flags: u16, ext: bool) {
-        let Some((origin, scale)) = self.placement() else {
+        let (Some(session), Some(window)) = (self.session(), self.window()) else {
             return;
         };
-        let (w, h) = self.ivars().desktop.get();
-        let at = self.convertPoint_fromView(event.locationInWindow(), None);
-        let on = |v: f64, max: u32| (v / scale).clamp(0.0, (max - 1).min(u16::MAX as u32) as f64) as u16;
-        self.send(&ToSession::Mouse {
-            flags,
-            x: on(at.x - origin.x, w),
-            y: on(at.y - origin.y, h),
-            ext,
-        });
+        let at = window.convertPointToScreen(event.locationInWindow());
+        // While a button is down, macOS stays with the view where that began.
+        let view = if session.is_everywhere() {
+            session.view_at(at)
+        } else {
+            None
+        };
+        let spot = view.and_then(|v| v.spot(at)).or_else(|| self.spot(at));
+        if let Some((x, y)) = spot {
+            self.send(&ToSession::Mouse { flags, x, y, ext });
+        }
+    }
+
+    /// Where a point on the screen is on the desktop.
+    fn spot(&self, at: NSPoint) -> Option<(u16, u16)> {
+        let (origin, scale) = self.placement()?;
+        let part = self.ivars().part.get();
+        let at = self.convertPoint_fromView(self.window()?.convertPointFromScreen(at), None);
+        let on = |v: f64, start: u32, size: u32| {
+            let v = (v / scale).clamp(0.0, (size - 1) as f64) as u32;
+            (start + v).min(u16::MAX as u32) as u16
+        };
+        Some((
+            on(at.x - origin.x, part.x, part.width),
+            on(at.y - origin.y, part.y, part.height),
+        ))
     }
 
     fn other_button(&self, event: &NSEvent, down: u16) {
@@ -500,7 +576,7 @@ impl DesktopView {
 
     /// In wheel units: up and to the right are positive.
     fn scroll(&self, event: &NSEvent, dx: f64, dy: f64) {
-        let (x, y) = self.ivars().scrolled.get();
+        let (x, y) = self.hands().scrolled.get();
         let (mut x, mut y) = (x + dx, y + dy);
         for (left, wheel) in [(&mut y, WHEEL), (&mut x, HWHEEL)] {
             while left.abs() >= 1.0 {
@@ -515,7 +591,7 @@ impl DesktopView {
                 *left -= step * left.signum();
             }
         }
-        self.ivars().scrolled.set((x, y));
+        self.hands().scrolled.set((x, y));
     }
 }
 
@@ -538,7 +614,7 @@ fn on_ansi(code: u16) -> u16 {
     }
 }
 
-fn image(picture: &Reader) -> Option<CFRetained<CGImage>> {
+pub fn image(picture: &Reader) -> Option<CFRetained<CGImage>> {
     let (ptr, len) = picture.raw();
     // SAFETY: it's mapped for that long. The session may draw meanwhile, so
     // it's only copied: the worst is a picture with half of a change in it.

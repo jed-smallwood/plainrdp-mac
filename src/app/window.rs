@@ -1,6 +1,8 @@
 //! A session: its desktop, or what's going on while there isn't one. It's in a tab
 //! of the main window, or in a window of its own.
 
+mod spread;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -18,21 +20,24 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSNotification, NSObject, NSPoint, NSSize, NSString, NSURL};
+use objc2_foundation::{NSNotification, NSObject, NSPoint, NSRect, NSSize, NSString, NSURL};
 
 use super::clipboard::Clipboard;
 use super::connection::{self, Connection};
 use super::notice::Notice;
 use super::page::{Choice, Page};
-use super::view::DesktopView;
+use super::view::{self, DesktopView};
 use super::{MainOnly, avatar, keychain, keys, later, library, new_window, on_main, prompts, proton, ui};
 use crate::args;
+use crate::displays;
 use crate::ending::{self, Ending};
 use crate::frame::Reader;
-use crate::ipc::{FromSession, Pointer, ToSession};
+use crate::ipc::{Display, FromSession, Pointer, ToSession};
 use crate::managers::{self, Manager};
 use crate::profile::{self, DesktopLogin, Profile, ScreenMode};
 use crate::sshkeys::Link;
+
+pub use spread::screens_changed;
 
 /// How long the window has to keep its size before the desktop follows.
 const RESIZE_DELAY: Duration = Duration::from_millis(300);
@@ -42,8 +47,6 @@ const FRAME_TIME: Duration = Duration::from_millis(8);
 const HIDDEN_FRAME_TIME: Duration = Duration::from_millis(400);
 /// GNOME asks for the password on a second screen.
 const LOGIN_PAUSE: Duration = Duration::from_millis(1500);
-const MIN_SIDE: u32 = 200;
-const MAX_SIDE: u32 = 8192;
 const MAX_POINTER: u32 = 384;
 
 thread_local! {
@@ -169,12 +172,29 @@ pub struct Session {
     /// SSH keys being shared with the computer.
     keys: RefCell<Option<Link>>,
     picture: RefCell<Option<Reader>>,
+    /// All of the desktop as last drawn, for the Overview.
+    image: RefCell<Option<CFRetained<CGImage>>>,
     drawn: Cell<Option<Instant>>,
     drawing: Cell<bool>,
-    /// The size last asked for, with the scale.
-    asked: Cell<(u32, u32, u32)>,
+    /// The displays last asked for, and the Mac's numbers of them.
+    asked: RefCell<Vec<(Display, u32)>>,
     resizes: Cell<u32>,
     sheet: RefCell<Option<Retained<NSWindow>>>,
+    // For being on all displays: see `spread.rs`.
+    everywhere: Cell<bool>,
+    others: RefCell<Vec<spread::Other>>,
+    /// Its own window is on its way into full screen, or out of it.
+    moving: Cell<bool>,
+    /// Its own window is in full screen.
+    full: Cell<bool>,
+    /// It's to leave full screen when it can.
+    leaving: Cell<bool>,
+    /// Windows were added since it last got the keyboard.
+    added: Cell<bool>,
+    /// Counts changes to full screen.
+    moves: Cell<u32>,
+    /// Displays that macOS wouldn't show it on.
+    skipped: RefCell<Vec<u32>>,
 }
 
 /// Shows a connection's session, or opens a window and connects.
@@ -213,11 +233,20 @@ pub fn open(mtm: MainThreadMarker, p: &Profile) {
         notices: Notice::default(),
         keys: RefCell::default(),
         picture: RefCell::default(),
+        image: RefCell::default(),
         drawn: Cell::new(None),
         drawing: Cell::new(false),
-        asked: Cell::default(),
+        asked: RefCell::default(),
         resizes: Cell::new(0),
         sheet: RefCell::default(),
+        everywhere: Cell::new(false),
+        others: RefCell::default(),
+        moving: Cell::new(false),
+        full: Cell::new(false),
+        leaving: Cell::new(false),
+        added: Cell::new(false),
+        moves: Cell::new(0),
+        skipped: RefCell::default(),
     });
     session.view.set_session(&session);
     OPEN.with_borrow_mut(|open| open.insert(id, session.clone()));
@@ -226,6 +255,9 @@ pub fn open(mtm: MainThreadMarker, p: &Profile) {
         session.show();
     } else {
         let full = p.screen != ScreenMode::Window;
+        if p.screen == ScreenMode::AllMonitors {
+            session.start_everywhere();
+        }
         session.move_to_window(None, full, !p.separate_window);
     }
     session.connect();
@@ -238,7 +270,7 @@ impl Session {
 
     /// Whether what the user does goes to this session.
     pub fn is_in_front(&self) -> bool {
-        self.is_shown() && self.window().isKeyWindow()
+        self.is_shown() && (self.window().isKeyWindow() || self.other_windows().iter().any(|w| w.isKeyWindow()))
     }
 
     /// Whether its tab is the one chosen, or it has a window of its own.
@@ -318,7 +350,7 @@ impl Session {
             Some(at) => window.setFrameTopLeftPoint(NSPoint::new(at.x - 90.0, at.y + 14.0)),
             None => window.center(),
         }
-        let delegate = Delegate::new(mtm, self.id);
+        let delegate = Delegate::new(mtm, self.id, None);
         window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         *self.own.borrow_mut() = Some(Own {
             window: window.clone(),
@@ -340,7 +372,7 @@ impl Session {
         );
         self.show();
         if full_screen {
-            window.toggleFullScreen(None);
+            self.toggle_own(&window);
         }
         self.resized();
         library::sessions_changed();
@@ -361,6 +393,10 @@ impl Session {
 
     /// AppKit may still be using the window and its delegate.
     fn close_own(&self) {
+        self.close_others();
+        for state in [&self.everywhere, &self.moving, &self.full, &self.leaving, &self.added] {
+            state.set(false);
+        }
         let own = self.own.take();
         if let Some(own) = own {
             own.window.setDelegate(None);
@@ -370,8 +406,14 @@ impl Session {
         }
     }
 
-    /// From a tab, only the desktop goes full screen, and comes back after.
+    /// From a tab, only the desktop goes full screen, and comes back after. On all
+    /// displays, if the connection says so.
     pub fn toggle_full_screen(&self) {
+        let all = self.profile.borrow().screen == ScreenMode::AllMonitors;
+        let can = || self.can_be_everywhere() && self.separate_spaces();
+        if self.is_everywhere() || all && !self.full.get() && can() {
+            return self.toggle_everywhere();
+        }
         let own = self.own.borrow().as_ref().map(|own| own.window.clone());
         match own {
             Some(window) => window.toggleFullScreen(None),
@@ -425,7 +467,7 @@ impl Session {
     }
 
     pub fn image(&self) -> Option<CFRetained<CGImage>> {
-        self.view.image()
+        self.image.borrow().clone()
     }
 
     /// Brings it to the front.
@@ -459,6 +501,9 @@ impl Session {
     fn show_name(&self) {
         if let Some(own) = &*self.own.borrow() {
             own.window.setTitle(&NSString::from_str(&self.name()));
+        }
+        for window in self.other_windows() {
+            window.setTitle(&NSString::from_str(&self.name()));
         }
         library::sessions_changed();
     }
@@ -548,9 +593,11 @@ impl Session {
         if let Some(content) = self.window().contentView() {
             content.layoutSubtreeIfNeeded();
         }
-        let (width, height, scale) = self.wanted_size();
-        self.asked.set((width, height, scale));
-        let args = match args::build(&p, (width, height, scale)) {
+        let wanted = self.wanted();
+        let displays: Vec<Display> = wanted.iter().map(|(d, _)| *d).collect();
+        *self.asked.borrow_mut() = wanted;
+        let (width, height) = displays::size(&displays);
+        let args = match args::build(&p, (width, height, displays[0].scale)) {
             Ok(args) => args,
             Err(message) => {
                 return self.ended(Some(Ending {
@@ -560,7 +607,7 @@ impl Session {
             }
         };
         let id = self.id;
-        let started = Connection::start(args, &connection::log_path(&p.name), move |msg| {
+        let started = Connection::start(args, displays, &connection::log_path(&p.name), move |msg| {
             if let Some(session) = find(id).filter(|s| s.attempt.get() == attempt) {
                 session.on_message(msg);
             }
@@ -603,14 +650,15 @@ impl Session {
                 if !self.shares_keys() {
                     self.share_keys();
                 }
-                // The window may have changed meanwhile.
+                // The window may have changed meanwhile, and other displays can join.
                 self.resized();
+                self.settle();
             }
             Some(FromSession::Reconnecting) => {
                 self.set_state(State::Connecting);
                 self.say_busy(&format!("Connecting to {} again…", self.name()));
             }
-            Some(FromSession::Pointer(pointer)) => self.view.set_pointer(match pointer {
+            Some(FromSession::Pointer(pointer)) => self.set_pointer(match pointer {
                 Pointer::Arrow => None,
                 Pointer::Hidden => Some((1, 1, 0, 0, vec![0; 4])),
                 Pointer::Image {
@@ -903,8 +951,9 @@ impl Session {
         self.notices.hide();
         let title = ending.as_ref().map_or("Disconnected", |e| e.title);
         self.set_state(State::Ended(title.to_string()));
-        self.view.set_pointer(None);
+        self.set_pointer(None);
         self.end_sheet();
+        self.settle();
         match ending {
             Some(ending) => self.say_ended(&ending),
             None => self.close(),
@@ -917,7 +966,8 @@ impl Session {
         if self.drawing.get() {
             return;
         }
-        let seen = self.is_shown() && self.window().occlusionState().contains(NSWindowOcclusionState::Visible);
+        let visible = |w: &NSWindow| w.occlusionState().contains(NSWindowOcclusionState::Visible);
+        let seen = self.is_shown() && (visible(&self.window()) || self.other_windows().iter().any(|w| visible(w)));
         let time = if seen { FRAME_TIME } else { HIDDEN_FRAME_TIME };
         let wait = self.drawn.get().and_then(|at| time.checked_sub(at.elapsed()));
         if let Some(wait) = wait {
@@ -935,18 +985,62 @@ impl Session {
         if let Some(connection) = &*self.connection.borrow() {
             connection.dirty.store(false, Ordering::Release);
         }
-        if let Some(picture) = &*self.picture.borrow() {
-            self.view.show(picture);
+        let image = self
+            .picture
+            .borrow()
+            .as_ref()
+            .and_then(|p| Some((view::image(p)?, p.width, p.height)));
+        if let Some((image, width, height)) = image {
+            self.show_image(&image, width, height);
+            *self.image.borrow_mut() = Some(image);
         }
         self.drawn.set(Some(Instant::now()));
     }
 
-    /// The view's size in pixels, and the display's scale in percent.
-    fn wanted_size(&self) -> (u32, u32, u32) {
-        let size = self.view.convertSizeToBacking(self.view.bounds().size);
-        let side = |v: f64| (v.round() as u32).clamp(MIN_SIDE, MAX_SIDE);
-        let scale = (self.window().backingScaleFactor() * 100.0).round() as u32;
-        (side(size.width) & !1, side(size.height), scale.clamp(100, 500))
+    /// Gives each view its part of the desktop.
+    fn show_image(&self, image: &CGImage, width: u32, height: u32) {
+        let whole = displays::Area {
+            width,
+            height,
+            ..Default::default()
+        };
+        let asked = self.asked.borrow();
+        let places: Vec<Display> = asked.iter().map(|(d, _)| *d).collect();
+        // Until the computer has changed the desktop, or if it doesn't, all of it is
+        // in the session's own window.
+        let fits = self.is_everywhere() && places.len() > 1 && displays::size(&places) == (width, height);
+        let parts = if fits { displays::parts(&places) } else { Vec::new() };
+        let part = |display: u32| {
+            parts
+                .iter()
+                .zip(&*asked)
+                .find(|(_, (_, id))| *id == display)
+                .map(|(part, _)| *part)
+        };
+        self.view.show(Some((image, part(self.display()).unwrap_or(whole))));
+        for other in &*self.others.borrow() {
+            other.view.show(part(other.display).map(|part| (image, part)));
+        }
+    }
+
+    fn set_pointer(&self, shape: Option<(u32, u32, u32, u32, Vec<u8>)>) {
+        for view in self.views() {
+            view.set_pointer(shape.as_ref());
+        }
+    }
+
+    /// The view under the mouse, which can have left the one where a button went
+    /// down. The point is on the screen.
+    pub fn view_at(&self, at: NSPoint) -> Option<Retained<DesktopView>> {
+        let inside = |r: NSRect| {
+            at.x >= r.origin.x
+                && at.y >= r.origin.y
+                && at.x < r.origin.x + r.size.width
+                && at.y < r.origin.y + r.size.height
+        };
+        self.views()
+            .into_iter()
+            .find(|v| v.window().is_some_and(|w| inside(w.frame())))
     }
 
     /// Asks for a desktop that fits, once the window has settled. A tab that isn't
@@ -960,24 +1054,36 @@ impl Session {
             else {
                 return;
             };
-            if !args::follows_window(&session.profile.borrow()) {
+            // It changes once it's on all the displays it should be on.
+            if !args::follows_window(&session.profile.borrow()) || session.is_everywhere() && session.is_moving() {
                 return;
             }
-            let wanted = session.wanted_size();
-            if session.asked.replace(wanted) != wanted {
-                let (width, height, scale) = wanted;
-                session.send(&ToSession::Resize { width, height, scale });
+            let wanted = session.wanted();
+            if *session.asked.borrow() != wanted {
+                let displays = wanted.iter().map(|(d, _)| *d).collect();
+                *session.asked.borrow_mut() = wanted;
+                session.send(&ToSession::LayOut { displays });
+                // The parts may be others of the same desktop.
+                session.draw();
             }
         });
     }
 }
 
+/// A place of this size in the middle of an area.
+fn rect_center(area: NSRect, size: NSSize) -> NSRect {
+    let x = area.origin.x + (area.size.width - size.width) / 2.0;
+    let y = area.origin.y + (area.size.height - size.height) / 2.0;
+    NSRect::new(NSPoint::new(x, y), size)
+}
+
 define_class!(
-    /// Looks after a window of a session's own.
+    /// Looks after a window of a session's own. It has the session's number, and the
+    /// display's if it's not the main one.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "PlainRDPSessionDelegate"]
-    #[ivars = u32]
+    #[ivars = (u32, Option<u32>)]
     struct Delegate;
 
     unsafe impl NSObjectProtocol for Delegate {}
@@ -986,7 +1092,7 @@ define_class!(
         /// A session from a tab goes back to one, unless it's over.
         #[unsafe(method(windowShouldClose:))]
         fn should_close(&self, _: &NSWindow) -> bool {
-            let id = *self.ivars();
+            let (id, _) = *self.ivars();
             on_main(move || {
                 let Some(session) = find(id) else { return };
                 let returns = session.own.borrow().as_ref().is_some_and(|own| own.returns);
@@ -1001,17 +1107,24 @@ define_class!(
 
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn did_enter_full_screen(&self, _: &NSNotification) {
-            if let Some(session) = find(*self.ivars()) {
-                session.notice("Press Control-Command-F to leave full screen", None);
-            }
+            let (id, display) = *self.ivars();
+            on_main(move || {
+                let Some(session) = find(id) else { return };
+                if display.is_none() {
+                    session.notice("Press Control-Command-F to leave full screen", None);
+                }
+                session.moved(display, true);
+            });
         }
 
         #[unsafe(method(windowDidExitFullScreen:))]
         fn did_exit_full_screen(&self, _: &NSNotification) {
-            let id = *self.ivars();
+            let (id, display) = *self.ivars();
             on_main(move || {
                 let Some(session) = find(id) else { return };
-                let back = session.own.borrow().as_ref().is_some_and(|own| own.only_full_screen);
+                session.moved(display, false);
+                let back = display.is_none()
+                    && session.own.borrow().as_ref().is_some_and(|own| own.only_full_screen);
                 if back {
                     session.move_to_tab();
                 }
@@ -1025,13 +1138,39 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn did_resign_key(&self, _: &NSNotification) {
-            front_left();
+            let (id, _) = *self.ivars();
+            if find(id).is_some_and(|s| s.is_everywhere()) {
+                // Its window on another display may be next.
+                on_main(front_changed);
+            } else {
+                front_left();
+            }
+        }
+
+        #[unsafe(method(windowWillEnterFullScreen:))]
+        fn will_enter_full_screen(&self, _: &NSNotification) {
+            self.moves();
+        }
+
+        #[unsafe(method(windowWillExitFullScreen:))]
+        fn will_exit_full_screen(&self, _: &NSNotification) {
+            self.moves();
+        }
+
+        #[unsafe(method(windowDidFailToEnterFullScreen:))]
+        fn did_fail_to_enter_full_screen(&self, _: &NSWindow) {
+            self.failed(false);
+        }
+
+        #[unsafe(method(windowDidFailToExitFullScreen:))]
+        fn did_fail_to_exit_full_screen(&self, _: &NSWindow) {
+            self.failed(true);
         }
 
         /// It's on another display.
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn did_change_backing_properties(&self, _: &NSNotification) {
-            if let Some(session) = find(*self.ivars()) {
+            if let Some(session) = find(self.ivars().0) {
                 session.resized();
             }
         }
@@ -1039,8 +1178,25 @@ define_class!(
 );
 
 impl Delegate {
-    fn new(mtm: MainThreadMarker, id: u32) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(id);
+    fn new(mtm: MainThreadMarker, id: u32, display: Option<u32>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars((id, display));
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn moves(&self) {
+        let (id, display) = *self.ivars();
+        if let Some(session) = find(id) {
+            session.moves(display);
+        }
+    }
+
+    fn failed(&self, full: bool) {
+        let (id, display) = *self.ivars();
+        eprintln!("plainrdp: macOS couldn't change full screen");
+        on_main(move || {
+            if let Some(session) = find(id) {
+                session.moved(display, full);
+            }
+        });
     }
 }

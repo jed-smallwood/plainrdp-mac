@@ -33,6 +33,8 @@ plain, native app around it. There are apps for
 - **Tabs, and an Overview.** Each session has a tab in the title bar, underlined in
   its connection's colour, and the Overview shows them all live. Drag a tab out for
   a window of its own.
+- **All your displays.** The remote desktop can fill every display, each with its own
+  size and sharpness, and go back into its tab after.
 - **Passwords where they belong.** In your keychain, 1Password or Proton Pass.
 - **Your things there, if you want.** A connection can show your home folder as a
   drive, print on your printers, and use your microphone.
@@ -78,6 +80,9 @@ After an update, macOS asks for each one the first time: choose **Always Allow**
 
 - Cmd+Q, W, H, M and comma stay the Mac's own. Control+Cmd+F is full screen.
 - In full screen there's only the desktop. Leaving it puts the session back in its tab.
+- View › Use All Displays fills them all, and Control+Cmd+F leaves. To open a
+  connection that way, choose **Full Screen on All Displays** under Edit
+  Connection › Display.
 - Control+Cmd+O shows the Overview. Cmd+Shift+[ and ] go to the tab beside.
 - Option+Cmd+L types a user name and password into a login screen, if the
   connection has a desktop login.
@@ -113,8 +118,7 @@ session and forwards an SSH agent from this Mac, which does the signing.
 
 ## What's next
 
-1. Using all displays at once
-2. A notarized release
+- A notarized release
 
 ## Build
 

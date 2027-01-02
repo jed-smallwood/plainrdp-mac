@@ -71,6 +71,7 @@ shortcuts, trackpad, full screen and Keychain.
 | A computer to test with | `native/test-server.c`, `tests/` | New |
 | The app's end of a session's process | `src/app/connection.rs` | Linux's `session.rs` |
 | A session, in a tab or window; its page and questions | `src/app/window.rs`, `page.rs`, `prompts.rs` | New |
+| On all displays: where each goes; their windows | `src/displays.rs`, `src/app/window/spread.rs` | New |
 | A session's screen, keys and mouse | `src/app/view.rs`, an `NSView` | New |
 | The `.app` bundle | `packaging/` | New |
 
@@ -115,6 +116,27 @@ The app runs itself again as `plainrdp --session`, once per session, as on Linux
 
 To check: that prompts for permission, such as for the local network, name
 PlainRDP and are asked once, not per process.
+
+### All displays
+
+A Mac window can't span displays, so each display gets a full-screen window.
+They show parts of one picture, as the computer has one desktop that's as big as
+all of them.
+
+- `src/displays.rs` turns the Mac's arrangement, in points, into the computer's, in
+  pixels. Beside a Retina display, things can't all keep their places. If they
+  would overlap, they go in a row.
+- The displays go with the connection for servers that can't change them later, and
+  through display control whenever they change. A server that can't have as many gets
+  the primary one.
+- Until the computer's desktop has the right size, all of it is in the main window.
+- macOS takes its time over full screen, so `src/app/window/spread.rs` does one
+  window after the other.
+- The windows take turns having the keyboard, as the mouse goes from one to the next.
+- It needs "Displays have separate Spaces", which macOS has on by default.
+
+`tests/app.sh` adds a display with an undocumented part of macOS, as GitHub's Macs
+have one.
 
 ### Keyboard
 
@@ -216,8 +238,6 @@ To release: set the version in `Cargo.toml`, merge, and push a tag such as
 Milestones 1 and 2 decide whether the rest is worth building. Milestone 1 has no
 saved anything: nothing to migrate if it's thrown away.
 
-Later, if wanted: all displays at once. A Mac window can't span
-displays, so that takes one window for each.
 
 ## Signing
 
